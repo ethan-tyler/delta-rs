@@ -326,14 +326,17 @@ pub enum UnityCatalogConfigKey {
     /// - `unity_allow_http_url`
     AllowHttpUrl,
 
-    /// Temporary credential operation for `uc://` table opens.
+    /// Temporary credential operation for `uc://` table opens and DataFusion
+    /// catalog/schema providers.
     ///
     /// Supported keys:
     /// - `unity_credential_operation`
     ///
     /// Supported values are `read`, which requests only READ credentials, and
     /// `read_write`, which requests READ_WRITE credentials and falls back to READ.
-    /// Values are case-insensitive and the default is `read_write`.
+    /// Values are case-insensitive and the default is `read_write`. Use `read`
+    /// only for read-only workloads; storage writes and catalog-managed commits
+    /// will fail when attempted with READ-scoped credentials.
     CredentialOperation,
 }
 
@@ -465,7 +468,8 @@ pub struct UnityCatalogBuilder {
     #[builder(default)]
     allow_http_url: bool,
 
-    /// Temporary credential operation used for `uc://` table opens
+    /// Temporary credential operation used for `uc://` table opens and
+    /// DataFusion catalog/schema providers
     #[builder(default = "read_write".to_string(), setter(into))]
     credential_operation: String,
 
@@ -1412,7 +1416,12 @@ mod tests {
     use reqwest_middleware::ClientWithMiddleware;
     use serde_json::json;
     use std::collections::HashMap;
-    use std::sync::{Arc, Mutex};
+    use std::sync::{Arc, Mutex, OnceLock};
+
+    fn credential_operation_env_lock() -> &'static tokio::sync::Mutex<()> {
+        static LOCK: OnceLock<tokio::sync::Mutex<()>> = OnceLock::new();
+        LOCK.get_or_init(|| tokio::sync::Mutex::new(()))
+    }
 
     fn mock_storage_options(
         server: &MockServer,
@@ -1466,6 +1475,142 @@ mod tests {
         })
     }
 
+    async fn mock_managed_table<'a>(server: &'a MockServer, location: &str) -> httpmock::Mock<'a> {
+        server
+            .mock_async(|when, then| {
+                when.method(GET).path(
+                    "/api/2.1/unity-catalog/delta/v1/catalogs/catalog/schemas/schema/tables/table",
+                );
+                then.status(200).json_body(json!({
+                    "metadata": {
+                        "etag": "etag",
+                        "table-type": "MANAGED",
+                        "table-uuid": "table-id",
+                        "location": location,
+                        "created-time": 0,
+                        "updated-time": 0,
+                        "columns": {"type": "struct", "fields": []},
+                        "partition-columns": [],
+                        "properties": {"delta.feature.catalogManaged": "supported"},
+                        "last-commit-version": 0,
+                        "last-commit-timestamp-ms": 0
+                    },
+                    "commits": [],
+                    "latest-table-version": 0
+                }));
+            })
+            .await
+    }
+
+    fn managed_credentials(location: &str, operation: &str) -> serde_json::Value {
+        json!({
+            "storage-credentials": [{
+                "prefix": location,
+                "operation": operation,
+                "expiration-time-ms": null,
+                "config": {}
+            }]
+        })
+    }
+
+    fn catalog_managed_test_table() -> tempfile::TempDir {
+        let table_dir = tempfile::tempdir().unwrap();
+        let log_dir = table_dir.path().join("_delta_log");
+        std::fs::create_dir_all(&log_dir).unwrap();
+        let actions = [
+            json!({
+                "commitInfo": {
+                    "timestamp": 1,
+                    "inCommitTimestamp": 1
+                }
+            }),
+            json!({
+                "protocol": {
+                    "minReaderVersion": 3,
+                    "minWriterVersion": 7,
+                    "readerFeatures": ["catalogManaged"],
+                    "writerFeatures": ["catalogManaged", "inCommitTimestamp"]
+                }
+            }),
+            json!({
+                "metaData": {
+                    "id": "table-id",
+                    "format": {"provider": "parquet", "options": {}},
+                    "schemaString": r#"{"type":"struct","fields":[{"name":"id","type":"long","nullable":true,"metadata":{}}]}"#,
+                    "partitionColumns": [],
+                    "configuration": {
+                        "delta.enableInCommitTimestamps": "true",
+                        "delta.feature.catalogManaged": "supported"
+                    },
+                    "createdTime": 0
+                }
+            }),
+        ];
+        let body = actions
+            .into_iter()
+            .map(|action| action.to_string())
+            .collect::<Vec<_>>()
+            .join("\n");
+        std::fs::write(log_dir.join("00000000000000000000.json"), body).unwrap();
+        table_dir
+    }
+
+    async fn assert_uc_open_read_write_fallback(credential_operation: Option<&str>) {
+        register_handlers(None);
+        let server = MockServer::start_async().await;
+        let location = reqwest::Url::from_file_path(TestTables::Simple.as_path())
+            .unwrap()
+            .to_string();
+        let table_mock = mock_table(&server, &location).await;
+        let operations = Arc::new(Mutex::new(Vec::new()));
+        let recorded_operations = Arc::clone(&operations);
+        let credential_location = location.clone();
+        let credentials_mock = server
+            .mock_async(move |when, then| {
+                when.method(POST)
+                    .path("/api/2.1/unity-catalog/temporary-table-credentials");
+                then.respond_with(move |request: &httpmock::HttpMockRequest| {
+                    let body: serde_json::Value =
+                        serde_json::from_slice(request.body_ref()).unwrap();
+                    let operation = body["operation"].as_str().unwrap().to_string();
+                    recorded_operations.lock().unwrap().push(operation.clone());
+
+                    let (status, body) = if operation == "READ_WRITE" {
+                        (
+                            403,
+                            json!({
+                                "error_code": "PERMISSION_DENIED",
+                                "message": "READ_WRITE is not allowed",
+                                "details": []
+                            }),
+                        )
+                    } else {
+                        (200, temporary_credentials(&credential_location))
+                    };
+                    httpmock::HttpMockResponse::builder()
+                        .status(status)
+                        .header("content-type", "application/json")
+                        .body(body.to_string())
+                        .build()
+                });
+            })
+            .await;
+
+        open_table_with_storage_options(
+            reqwest::Url::parse("uc://catalog.schema.table").unwrap(),
+            mock_storage_options(&server, credential_operation),
+        )
+        .await
+        .unwrap();
+
+        table_mock.assert_async().await;
+        credentials_mock.assert_calls_async(2).await;
+        assert_eq!(
+            *operations.lock().unwrap(),
+            ["READ_WRITE".to_string(), "READ".to_string()]
+        );
+    }
+
     #[test]
     fn test_unitycatalogbuilder_with_storage_options() {
         let mut storage_options = HashMap::new();
@@ -1512,17 +1657,26 @@ mod tests {
         assert_eq!(builder.authority_id, Some("test_tenant".to_string()));
     }
 
-    #[test]
-    fn test_env_with_storage_options_override() {
+    #[tokio::test]
+    async fn test_env_with_storage_options_override() {
+        let _guard = credential_operation_env_lock().lock().await;
         unsafe {
             std::env::set_var("DATABRICKS_HOST", "https://env.databricks.com");
             std::env::set_var("DATABRICKS_TOKEN", "env_token");
+            std::env::set_var("UNITY_CREDENTIAL_OPERATION", "read");
         }
+
+        let env_builder = UnityCatalogBuilder::from_env();
+        assert_eq!(env_builder.credential_operation, "read");
 
         let mut storage_options = HashMap::new();
         storage_options.insert(
             "databricks_host".to_string(),
             "https://override.databricks.com".to_string(),
+        );
+        storage_options.insert(
+            "unity_credential_operation".to_string(),
+            "read_write".to_string(),
         );
 
         let builder = UnityCatalogBuilder::from_env()
@@ -1534,10 +1688,12 @@ mod tests {
             Some("https://override.databricks.com".to_string())
         );
         assert_eq!(builder.bearer_token, Some("env_token".to_string()));
+        assert_eq!(builder.credential_operation, "read_write");
 
         unsafe {
             std::env::remove_var("DATABRICKS_HOST");
             std::env::remove_var("DATABRICKS_TOKEN");
+            std::env::remove_var("UNITY_CREDENTIAL_OPERATION");
         }
     }
 
@@ -1688,43 +1844,146 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread")]
-    async fn test_uc_open_default_credentials_fall_back_to_read() {
+    async fn test_uc_open_with_read_reports_read_failure() {
         register_handlers(None);
         let server = MockServer::start_async().await;
         let location = reqwest::Url::from_file_path(TestTables::Simple.as_path())
             .unwrap()
             .to_string();
         let table_mock = mock_table(&server, &location).await;
+        let read_mock = server
+            .mock_async(|when, then| {
+                when.method(POST)
+                    .path("/api/2.1/unity-catalog/temporary-table-credentials")
+                    .json_body(json!({
+                        "table_id": "table-id",
+                        "operation": "READ"
+                    }));
+                then.status(403).json_body(json!({
+                    "error_code": "PERMISSION_DENIED",
+                    "message": "READ is not allowed",
+                    "details": []
+                }));
+            })
+            .await;
+        let read_write_mock = server
+            .mock_async(|when, then| {
+                when.method(POST)
+                    .path("/api/2.1/unity-catalog/temporary-table-credentials")
+                    .json_body(json!({
+                        "table_id": "table-id",
+                        "operation": "READ_WRITE"
+                    }));
+                then.status(500);
+            })
+            .await;
+
+        let error = open_table_with_storage_options(
+            reqwest::Url::parse("uc://catalog.schema.table").unwrap(),
+            mock_storage_options(&server, Some("read")),
+        )
+        .await
+        .unwrap_err();
+
+        table_mock.assert_async().await;
+        read_mock.assert_async().await;
+        assert_eq!(read_write_mock.calls_async().await, 0);
+        assert!(
+            error
+                .to_string()
+                .contains("READ failed: READ is not allowed"),
+            "unexpected error: {error}"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn test_uc_open_default_credentials_fall_back_to_read() {
+        let _guard = credential_operation_env_lock().lock().await;
+        assert_uc_open_read_write_fallback(None).await;
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn test_uc_open_with_explicit_read_write_falls_back_to_read() {
+        assert_uc_open_read_write_fallback(Some("ReAd_WrItE")).await;
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn test_catalog_managed_open_with_read_credentials_requests_only_read() {
+        register_handlers(None);
+        let server = MockServer::start_async().await;
+        let table_dir = catalog_managed_test_table();
+        let location = reqwest::Url::from_directory_path(table_dir.path())
+            .unwrap()
+            .to_string();
+        let table_mock = mock_managed_table(&server, &location).await;
+        let read_mock = server
+            .mock_async(|when, then| {
+                when.method(GET)
+                    .path(
+                        "/api/2.1/unity-catalog/delta/v1/catalogs/catalog/schemas/schema/tables/table/credentials",
+                    )
+                    .query_param("operation", "READ");
+                then.status(200)
+                    .json_body(managed_credentials(&location, "READ"));
+            })
+            .await;
+        let read_write_mock = server
+            .mock_async(|when, then| {
+                when.method(GET)
+                    .path(
+                        "/api/2.1/unity-catalog/delta/v1/catalogs/catalog/schemas/schema/tables/table/credentials",
+                    )
+                    .query_param("operation", "READ_WRITE");
+                then.status(500);
+            })
+            .await;
+
+        open_table_with_storage_options(
+            reqwest::Url::parse("uc://catalog.schema.table").unwrap(),
+            mock_storage_options(&server, Some("read")),
+        )
+        .await
+        .unwrap();
+
+        assert!(table_mock.calls_async().await > 0);
+        read_mock.assert_async().await;
+        assert_eq!(read_write_mock.calls_async().await, 0);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn test_catalog_managed_open_default_credentials_fall_back_to_read() {
+        let _guard = credential_operation_env_lock().lock().await;
+        register_handlers(None);
+        let server = MockServer::start_async().await;
+        let table_dir = catalog_managed_test_table();
+        let location = reqwest::Url::from_directory_path(table_dir.path())
+            .unwrap()
+            .to_string();
+        let table_mock = mock_managed_table(&server, &location).await;
         let operations = Arc::new(Mutex::new(Vec::new()));
         let recorded_operations = Arc::clone(&operations);
         let credential_location = location.clone();
         let credentials_mock = server
             .mock_async(move |when, then| {
-                when.method(POST)
-                    .path("/api/2.1/unity-catalog/temporary-table-credentials");
+                when.method(GET).path(
+                    "/api/2.1/unity-catalog/delta/v1/catalogs/catalog/schemas/schema/tables/table/credentials",
+                );
                 then.respond_with(move |request: &httpmock::HttpMockRequest| {
-                    let body: serde_json::Value =
-                        serde_json::from_slice(request.body_ref()).unwrap();
-                    let operation = body["operation"].as_str().unwrap().to_string();
+                    let operation = request.query_params_map()["operation"].clone();
                     recorded_operations.lock().unwrap().push(operation.clone());
 
-                    let (status, body) = if operation == "READ_WRITE" {
-                        (
-                            403,
-                            json!({
-                                "error_code": "PERMISSION_DENIED",
-                                "message": "READ_WRITE is not allowed",
-                                "details": []
-                            }),
-                        )
+                    if operation == "READ_WRITE" {
+                        httpmock::HttpMockResponse::builder()
+                            .status(403)
+                            .body("READ_WRITE is not allowed")
+                            .build()
                     } else {
-                        (200, temporary_credentials(&credential_location))
-                    };
-                    httpmock::HttpMockResponse::builder()
-                        .status(status)
-                        .header("content-type", "application/json")
-                        .body(body.to_string())
-                        .build()
+                        httpmock::HttpMockResponse::builder()
+                            .status(200)
+                            .header("content-type", "application/json")
+                            .body(managed_credentials(&credential_location, "READ").to_string())
+                            .build()
+                    }
                 });
             })
             .await;
@@ -1736,7 +1995,7 @@ mod tests {
         .await
         .unwrap();
 
-        table_mock.assert_async().await;
+        assert!(table_mock.calls_async().await > 0);
         credentials_mock.assert_calls_async(2).await;
         assert_eq!(
             *operations.lock().unwrap(),
