@@ -7,6 +7,7 @@ use datafusion::{
         SessionState, SessionStateBuilder,
         disk_manager::DiskManagerBuilder,
         memory_pool::FairSpillPool,
+        object_store::ObjectStoreUrl,
         runtime_env::{RuntimeEnv, RuntimeEnvBuilder},
     },
     prelude::{SessionConfig, SessionContext},
@@ -18,6 +19,42 @@ use crate::delta_datafusion::engine::AsObjectStoreUrl;
 use crate::delta_datafusion::planner::DeltaPlanner;
 use crate::errors::{DeltaResult, DeltaTableError};
 use crate::logstore::LogStore;
+
+pub(crate) fn table_object_store_url(log_store: &dyn LogStore) -> DeltaResult<ObjectStoreUrl> {
+    let legacy_url = log_store.object_store_url();
+    ObjectStoreUrl::parse(
+        legacy_url
+            .as_str()
+            .replacen("delta-rs://", "delta-rs-table://", 1),
+    )
+    .map_err(DeltaTableError::from)
+}
+
+fn registry_marker_url(
+    scheme: &str,
+    object_store_url: &ObjectStoreUrl,
+) -> DeltaResult<ObjectStoreUrl> {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let bytes = object_store_url.as_str().as_bytes();
+    let mut host = String::with_capacity(bytes.len() * 2);
+    for byte in bytes {
+        host.push(HEX[(byte >> 4) as usize] as char);
+        host.push(HEX[(byte & 0x0f) as usize] as char);
+    }
+    ObjectStoreUrl::parse(format!("{scheme}://{host}")).map_err(DeltaTableError::from)
+}
+
+fn object_store_bucket_marker_url(
+    object_store_url: &ObjectStoreUrl,
+) -> DeltaResult<ObjectStoreUrl> {
+    registry_marker_url("delta-rs-bucket", object_store_url)
+}
+
+pub(crate) fn object_store_collision_url(
+    object_store_url: &ObjectStoreUrl,
+) -> DeltaResult<ObjectStoreUrl> {
+    registry_marker_url("delta-rs-collision", object_store_url)
+}
 
 /// Create a default [`DeltaSessionContext`], a DataFusion session pre-configured with the
 /// settings delta-rs relies on (custom planner, object-store registration, etc.).
@@ -55,19 +92,18 @@ pub fn create_session_state_with_spill_config(
 }
 
 pub(crate) trait DeltaSessionExt: DataFusionSession {
-    /// Ensure the session's `RuntimeEnv` has the object store registered for the log store's
-    /// root URL.
+    /// Ensure the session's `RuntimeEnv` has the object store registered under both its physical
+    /// root URL and a unique per-table URL.
     ///
     /// Pass the table's long-lived store, never an operation-scoped one: the session outlives
     /// the scope, and a scoped store refuses every call once its scope is closed.
     ///
-    /// This method is idempotent and will not overwrite an existing object store mapping for the
-    /// URL.
+    /// This method is idempotent and will not overwrite existing object store mappings.
     ///
     /// Note: this is a best-effort "check then register" helper and is not atomic. Concurrent
     /// callers may race and register the same mapping multiple times (typically benign).
     ///
-    /// If the session already has a (stale/incorrect) object store registered for the URL, this
+    /// If the session already has a (stale/incorrect) object store registered for either URL, this
     /// method will not replace it; callers must explicitly override the mapping via
     /// `RuntimeEnv::register_object_store`.
     fn ensure_object_store_registered(&self, log_store: &dyn LogStore) -> DeltaResult<()>;
@@ -80,7 +116,7 @@ pub(crate) trait DeltaSessionExt: DataFusionSession {
     /// table-relative paths.
     ///
     /// Only non-migrated/legacy operations should rely on this behavior; the newer table provider
-    /// path does not rely on these internal/special `delta-rs://...` URLs.
+    /// path uses a separate per-table key backed by the root object store.
     ///
     /// This does not support fully-qualified file URLs (e.g. shallow clones). Prefer
     /// `ensure_object_store_registered` in new code. As there, pass the table's long-lived
@@ -103,10 +139,31 @@ where
     T: DataFusionSession + ?Sized,
 {
     fn ensure_object_store_registered(&self, log_store: &dyn LogStore) -> DeltaResult<()> {
-        let url = log_store.root_url().as_object_store_url();
-        if self.runtime_env().object_store(&url).is_err() {
-            self.runtime_env()
-                .register_object_store(url.as_ref(), log_store.root_object_store());
+        let runtime = self.runtime_env();
+        let physical_url = log_store.root_url().as_object_store_url();
+        let table_url = table_object_store_url(log_store)?;
+        let root_store = log_store.root_object_store();
+
+        if runtime.object_store(&table_url).is_err() {
+            let physical_store = runtime.object_store(&physical_url).ok();
+            let marker_url = object_store_bucket_marker_url(&physical_url)?;
+            let marker_store = physical_store.unwrap_or_else(|| Arc::clone(&root_store));
+            let bucket_already_registered = runtime
+                .register_object_store(marker_url.as_ref(), Arc::clone(&marker_store))
+                .is_some();
+
+            let table_store = if bucket_already_registered {
+                let collision_url = object_store_collision_url(&physical_url)?;
+                runtime.register_object_store(collision_url.as_ref(), Arc::clone(&root_store));
+                root_store.clone()
+            } else {
+                marker_store
+            };
+            runtime.register_object_store(table_url.as_ref(), table_store);
+        }
+
+        if runtime.object_store(&physical_url).is_err() {
+            runtime.register_object_store(physical_url.as_ref(), root_store);
         }
         Ok(())
     }
@@ -451,6 +508,8 @@ mod tests {
 
         let url = table.log_store().root_url().as_object_store_url();
         assert!(session.runtime_env().object_store(&url).is_ok());
+        let table_url = table_object_store_url(table.log_store().as_ref()).unwrap();
+        assert!(session.runtime_env().object_store(&table_url).is_ok());
     }
 
     #[test]

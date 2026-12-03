@@ -772,6 +772,11 @@ impl TableProvider for DeltaScan {
         scan::execution_plan(
             &self.config,
             session,
+            self.log_store
+                .as_deref()
+                .map(|log_store| scan::TableObjectStore::try_new(log_store, session))
+                .transpose()?
+                .flatten(),
             scan_plan,
             stream,
             engine,
