@@ -90,9 +90,11 @@ use crate::{
         DeltaScanConfig,
         engine::{AsObjectStoreUrl as _, to_datafusion_scalar},
         file_id::wrap_file_id_value,
+        session::{object_store_collision_url, table_object_store_url},
         table_provider::next::DeletionVectorSelection,
     },
     kernel::LogicalFileView,
+    logstore::LogStore,
 };
 
 mod exec;
@@ -112,6 +114,38 @@ struct PhysicalFileIdentity {
     object_meta: ObjectMeta,
 }
 
+pub(super) struct TableObjectStore {
+    table_root: Url,
+    physical_store_url: ObjectStoreUrl,
+    table_store_url: ObjectStoreUrl,
+}
+
+impl TableObjectStore {
+    pub(super) fn try_new(
+        log_store: &dyn LogStore,
+        session: &dyn Session,
+    ) -> crate::DeltaResult<Option<Self>> {
+        let table_root = super::ensure_table_root_url(log_store.root_url());
+        let physical_store_url = table_root.as_object_store_url();
+        let collision_url = object_store_collision_url(&physical_store_url)?;
+        if session.runtime_env().object_store(&collision_url).is_err() {
+            return Ok(None);
+        }
+        let table_store_url = table_object_store_url(log_store)?;
+        Ok(Some(Self {
+            table_root,
+            physical_store_url,
+            table_store_url,
+        }))
+    }
+
+    fn store_url_for_file(&self, file_url: &Url) -> Option<&ObjectStoreUrl> {
+        (file_url.as_object_store_url() == self.physical_store_url
+            && file_url.path().starts_with(self.table_root.path()))
+        .then_some(&self.table_store_url)
+    }
+}
+
 struct ReplayedScanFiles {
     files: Vec<ScanFileContext>,
     transforms: HashMap<String, Arc<Expression>>,
@@ -126,6 +160,7 @@ struct ReplayedScanFiles {
 pub(super) async fn execution_plan(
     config: &DeltaScanConfig,
     session: &dyn Session,
+    table_object_store: Option<TableObjectStore>,
     scan_plan: KernelScanPlan,
     stream: ScanMetadataStream,
     engine: Arc<dyn Engine>,
@@ -211,7 +246,15 @@ pub(super) async fn execution_plan(
         ))
     });
 
-    get_data_scan_plan(session, scan_plan, replayed, limit, file_pruner).await
+    get_data_scan_plan(
+        session,
+        table_object_store.as_ref(),
+        scan_plan,
+        replayed,
+        limit,
+        file_pruner,
+    )
+    .await
 }
 
 /// Load deletion-vector keep masks for the selected files.
@@ -543,6 +586,7 @@ fn validate_dv_parquet_metadata(
 
 async fn get_data_scan_plan(
     session: &dyn Session,
+    table_object_store: Option<&TableObjectStore>,
     scan_plan: KernelScanPlan,
     replayed: ReplayedScanFiles,
     limit: Option<usize>,
@@ -586,7 +630,11 @@ async fn get_data_scan_plan(
                 .reserve_exact(partitioned_file.partition_values.len());
             partitioned_file = partitioned_file.with_statistics(Arc::new(stats));
         }
-        Ok::<_, DataFusionError>((f.meta.location.as_object_store_url(), partitioned_file))
+        let store_url = table_object_store
+            .and_then(|store| store.store_url_for_file(&f.meta.location))
+            .cloned()
+            .unwrap_or_else(|| f.meta.location.as_object_store_url());
+        Ok::<_, DataFusionError>((store_url, partitioned_file))
     };
 
     let partitioned_files = files
@@ -1356,6 +1404,7 @@ mod tests {
         let plan = execution_plan(
             &DeltaScanConfig::default(),
             &state,
+            None,
             scan_plan,
             stream,
             engine,

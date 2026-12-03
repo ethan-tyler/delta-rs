@@ -491,10 +491,11 @@ impl DeltaTable {
 
     /// Ensure the provided DataFusion session is prepared to read this table.
     ///
-    /// This registers the table's root object store with the session's `RuntimeEnv` if missing.
-    /// Registration is idempotent and will not overwrite an existing mapping.
+    /// This registers the table's root object store under both its physical URL and a unique
+    /// per-table URL with the session's `RuntimeEnv` if missing. Registration is idempotent and
+    /// will not overwrite existing mappings.
     ///
-    /// If the session already has an object store registered for the table's URL but it is stale or
+    /// If the session already has an object store registered for either URL but it is stale or
     /// incorrect, this method will not replace it. To override an existing mapping, call
     /// `RuntimeEnv::register_object_store` directly.
     ///
