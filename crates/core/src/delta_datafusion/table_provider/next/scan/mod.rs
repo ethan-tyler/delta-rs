@@ -90,7 +90,7 @@ use crate::{
         DeltaScanConfig,
         engine::{AsObjectStoreUrl as _, to_datafusion_scalar},
         file_id::wrap_file_id_value,
-        session::{object_store_collision_url, table_object_store_url},
+        session::TableObjectStoreRegistry,
         table_provider::next::DeletionVectorSelection,
     },
     kernel::LogicalFileView,
@@ -125,24 +125,32 @@ impl TableObjectStore {
         log_store: &dyn LogStore,
         session: &dyn Session,
     ) -> crate::DeltaResult<Option<Self>> {
-        let table_root = super::ensure_table_root_url(log_store.root_url());
-        let physical_store_url = table_root.as_object_store_url();
-        let collision_url = object_store_collision_url(&physical_store_url)?;
-        if session.runtime_env().object_store(&collision_url).is_err() {
+        let registry = TableObjectStoreRegistry::try_new(log_store)?;
+        if !registry.should_use_table_store(session.runtime_env().as_ref()) {
             return Ok(None);
         }
-        let table_store_url = table_object_store_url(log_store)?;
+        let table_root = super::ensure_table_root_url(log_store.root_url());
         Ok(Some(Self {
             table_root,
-            physical_store_url,
-            table_store_url,
+            physical_store_url: registry.physical_url().clone(),
+            table_store_url: registry.table_url().clone(),
         }))
     }
 
-    fn store_url_for_file(&self, file_url: &Url) -> Option<&ObjectStoreUrl> {
-        (file_url.as_object_store_url() == self.physical_store_url
+    fn store_url_for_file(
+        &self,
+        file_url: &Url,
+        file_store_url: &ObjectStoreUrl,
+    ) -> Option<&ObjectStoreUrl> {
+        (file_store_url == &self.physical_store_url
             && file_url.path().starts_with(self.table_root.path()))
         .then_some(&self.table_store_url)
+    }
+
+    pub(super) fn table_root_for_store(&self) -> Url {
+        let mut table_root = <ObjectStoreUrl as AsRef<Url>>::as_ref(&self.table_store_url).clone();
+        table_root.set_path(self.table_root.path());
+        table_root
     }
 }
 
@@ -182,6 +190,9 @@ pub(super) async fn execution_plan(
         config.clone(),
         stream,
         file_selection,
+        table_object_store
+            .as_ref()
+            .map(TableObjectStore::table_root_for_store),
     )
     .await?;
 
@@ -268,6 +279,7 @@ pub(super) async fn replay_deletion_vectors(
     config: &DeltaScanConfig,
     stream: ScanMetadataStream,
     file_selection: Option<&ResolvedFileSelection>,
+    dv_table_root: Option<Url>,
 ) -> Result<Vec<DeletionVectorSelection>> {
     let mut stream = ScanFileStream::new(
         engine,
@@ -275,6 +287,7 @@ pub(super) async fn replay_deletion_vectors(
         config.clone(),
         file_selection.map(|selection| &selection.active_file_ids),
         stream,
+        dv_table_root,
     );
     while stream.try_next().await?.is_some() {}
 
@@ -404,6 +417,7 @@ async fn replay_files(
     scan_config: DeltaScanConfig,
     stream: ScanMetadataStream,
     file_selection: Option<&ResolvedFileSelection>,
+    dv_table_root: Option<Url>,
 ) -> Result<ReplayedScanFiles> {
     let mut stream = ScanFileStream::new(
         engine,
@@ -411,6 +425,7 @@ async fn replay_files(
         scan_config,
         file_selection.map(|selection| &selection.active_file_ids),
         stream,
+        dv_table_root,
     );
     let mut files = Vec::new();
     while let Some(file) = stream.try_next().await? {
@@ -630,10 +645,11 @@ async fn get_data_scan_plan(
                 .reserve_exact(partitioned_file.partition_values.len());
             partitioned_file = partitioned_file.with_statistics(Arc::new(stats));
         }
+        let physical_store_url = f.meta.location.as_object_store_url();
         let store_url = table_object_store
-            .and_then(|store| store.store_url_for_file(&f.meta.location))
+            .and_then(|store| store.store_url_for_file(&f.meta.location, &physical_store_url))
             .cloned()
-            .unwrap_or_else(|| f.meta.location.as_object_store_url());
+            .unwrap_or(physical_store_url);
         Ok::<_, DataFusionError>((store_url, partitioned_file))
     };
 
@@ -1284,18 +1300,81 @@ mod tests {
     use url::Url;
 
     use crate::{
-        assert_batches_sorted_eq,
+        ObjectStore, assert_batches_sorted_eq,
         delta_datafusion::{
             DeltaScanConfig, MissingSelectedFilePolicy,
             engine::DataFusionEngine,
-            session::create_session,
+            session::{DeltaSessionExt as _, create_session},
             table_provider::next::{FILE_ID_COLUMN_DEFAULT, FileSelection},
         },
         kernel::Snapshot,
+        logstore::{LogStoreRef, StorageConfig, logstore_with},
         test_utils::{TestResult, TestTables},
     };
 
     use super::{plan::build_parquet_predicate_schema, *};
+
+    fn memory_log_store(store: Arc<dyn ObjectStore>, path: &str) -> LogStoreRef {
+        let location =
+            Url::parse(&format!("memory://same-bucket/{path}")).expect("valid in-memory table URL");
+        logstore_with(store, &location, StorageConfig::default()).expect("valid log store")
+    }
+
+    #[test]
+    fn table_object_store_routes_only_files_beneath_the_exact_table_root() {
+        let table_store_url = ObjectStoreUrl::parse("delta-rs-table://table-a").unwrap();
+        let physical_store_url = ObjectStoreUrl::parse("s3://bucket").unwrap();
+        let table_store = TableObjectStore {
+            table_root: Url::parse("s3://bucket/a/").unwrap(),
+            physical_store_url: physical_store_url.clone(),
+            table_store_url: table_store_url.clone(),
+        };
+
+        let beneath_root = Url::parse("s3://bucket/a/part.parquet").unwrap();
+        assert_eq!(
+            table_store.store_url_for_file(&beneath_root, &physical_store_url),
+            Some(&table_store_url)
+        );
+
+        let adjacent_prefix = Url::parse("s3://bucket/ab/part.parquet").unwrap();
+        assert_eq!(
+            table_store.store_url_for_file(&adjacent_prefix, &physical_store_url),
+            None
+        );
+
+        let outside_root = Url::parse("s3://bucket/external/part.parquet").unwrap();
+        assert_eq!(
+            table_store.store_url_for_file(&outside_root, &physical_store_url),
+            None
+        );
+        let outside_store_url = table_store
+            .store_url_for_file(&outside_root, &physical_store_url)
+            .cloned()
+            .unwrap_or_else(|| physical_store_url.clone());
+        assert_eq!(outside_store_url, physical_store_url);
+
+        let other_authority = Url::parse("s3://other-bucket/a/part.parquet").unwrap();
+        let other_store_url = other_authority.as_object_store_url();
+        assert_eq!(
+            table_store.store_url_for_file(&other_authority, &other_store_url),
+            None
+        );
+    }
+
+    #[test]
+    fn table_object_store_requires_its_own_registered_key() -> TestResult {
+        let first = memory_log_store(Arc::new(InMemory::new()), "a");
+        let second = memory_log_store(Arc::new(InMemory::new()), "b");
+        let unregistered = memory_log_store(Arc::new(InMemory::new()), "c");
+        let session = create_session().state();
+
+        session.ensure_object_store_registered(first.as_ref())?;
+        session.ensure_object_store_registered(second.as_ref())?;
+
+        assert!(TableObjectStore::try_new(first.as_ref(), &session)?.is_some());
+        assert!(TableObjectStore::try_new(unregistered.as_ref(), &session)?.is_none());
+        Ok(())
+    }
 
     #[test]
     fn test_partitioned_files_to_file_groups_respects_dictionary_cardinality_limit() {

@@ -69,6 +69,8 @@ pin_project! {
 
         table_root: Url,
 
+        dv_table_root: Url,
+
         kernel_scan: Arc<KernelScan>,
 
         scan_config: DeltaScanConfig,
@@ -89,12 +91,15 @@ impl<'a, S> ScanFileStream<'a, S> {
         scan_config: DeltaScanConfig,
         file_selection: Option<&'a HashSet<String>>,
         stream: S,
+        dv_table_root: Option<Url>,
     ) -> Self {
+        let table_root = scan.table_root().clone();
         Self {
             metrics: ReplayStats::new(),
             dv_stream: ReceiverStreamBuilder::new(100),
             engine,
-            table_root: scan.table_root().clone(),
+            dv_table_root: dv_table_root.unwrap_or_else(|| table_root.clone()),
+            table_root,
             kernel_scan: scan.inner().clone(),
             stream,
             scan_config,
@@ -165,7 +170,7 @@ where
                                 super::super::redact_url_for_error(&file_url)
                             )))));
                         };
-                        let table_root = this.table_root.clone();
+                        let table_root = this.dv_table_root.clone();
                         let tx = this.dv_stream.tx();
 
                         let load_dv = move || {
@@ -582,6 +587,7 @@ mod tests {
             DeltaScanConfig::default(),
             None,
             stream::iter(metadata.into_iter().map(edit)),
+            None,
         )
         .try_collect()
         .await?;
