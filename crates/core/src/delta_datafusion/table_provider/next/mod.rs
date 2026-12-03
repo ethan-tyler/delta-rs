@@ -675,12 +675,20 @@ impl DeltaScan {
         }
 
         let stream = self.scan_metadata_stream(&scan_plan, engine.clone());
+        let dv_table_root = self
+            .log_store
+            .as_deref()
+            .map(|log_store| scan::TableObjectStore::try_new(log_store, session))
+            .transpose()?
+            .flatten()
+            .map(|store| store.table_root_for_store());
         scan::replay_deletion_vectors(
             engine,
             &scan_plan,
             &self.config,
             stream,
             resolved_file_selection.as_ref(),
+            dv_table_root,
         )
         .await
     }

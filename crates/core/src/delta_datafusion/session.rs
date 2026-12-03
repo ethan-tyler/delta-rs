@@ -15,27 +15,15 @@ use datafusion::{
 };
 use url::Url;
 
+use crate::ObjectStore;
 use crate::delta_datafusion::engine::AsObjectStoreUrl;
 use crate::delta_datafusion::planner::DeltaPlanner;
 use crate::errors::{DeltaResult, DeltaTableError};
 use crate::logstore::LogStore;
 
-pub(crate) fn table_object_store_url(log_store: &dyn LogStore) -> DeltaResult<ObjectStoreUrl> {
-    let legacy_url = log_store.object_store_url();
-    ObjectStoreUrl::parse(
-        legacy_url
-            .as_str()
-            .replacen("delta-rs://", "delta-rs-table://", 1),
-    )
-    .map_err(DeltaTableError::from)
-}
-
-fn registry_marker_url(
-    scheme: &str,
-    object_store_url: &ObjectStoreUrl,
-) -> DeltaResult<ObjectStoreUrl> {
+fn encoded_registry_url(scheme: &str, value: &str) -> DeltaResult<ObjectStoreUrl> {
     const HEX: &[u8; 16] = b"0123456789abcdef";
-    let bytes = object_store_url.as_str().as_bytes();
+    let bytes = value.as_bytes();
     let mut host = String::with_capacity(bytes.len() * 2);
     for byte in bytes {
         host.push(HEX[(byte >> 4) as usize] as char);
@@ -44,16 +32,87 @@ fn registry_marker_url(
     ObjectStoreUrl::parse(format!("{scheme}://{host}")).map_err(DeltaTableError::from)
 }
 
-fn object_store_bucket_marker_url(
-    object_store_url: &ObjectStoreUrl,
-) -> DeltaResult<ObjectStoreUrl> {
-    registry_marker_url("delta-rs-bucket", object_store_url)
+/// Synthetic object-store registry entries used by the newer table provider.
+///
+/// Each table has one lossless `table` key derived from its full root URL. Tables sharing a
+/// physical scheme and authority also share a `bucket` marker, which retains the first table's
+/// store, and a `collision` marker, which is installed once a second distinct table key is seen.
+/// Existing entries are never replaced. A scan may use its table key only when that key and the
+/// collision marker both exist and the physical entry still matches the bucket marker. Replacing
+/// the physical entry therefore remains an explicit caller override.
+///
+/// Registration is a best-effort check-then-register operation. Concurrent first registrations
+/// may briefly replace the bucket marker before restoring the winner, but the resulting entries
+/// retain the same invariant.
+#[derive(Debug)]
+pub(crate) struct TableObjectStoreRegistry {
+    physical: ObjectStoreUrl,
+    table: ObjectStoreUrl,
+    bucket: ObjectStoreUrl,
+    collision: ObjectStoreUrl,
 }
 
-pub(crate) fn object_store_collision_url(
-    object_store_url: &ObjectStoreUrl,
-) -> DeltaResult<ObjectStoreUrl> {
-    registry_marker_url("delta-rs-collision", object_store_url)
+impl TableObjectStoreRegistry {
+    pub(crate) fn try_new(log_store: &dyn LogStore) -> DeltaResult<Self> {
+        let physical = log_store.root_url().as_object_store_url();
+        Ok(Self {
+            table: encoded_registry_url("delta-rs-table", log_store.root_url().as_str())?,
+            bucket: encoded_registry_url("delta-rs-bucket", physical.as_str())?,
+            collision: encoded_registry_url("delta-rs-collision", physical.as_str())?,
+            physical,
+        })
+    }
+
+    pub(crate) fn physical_url(&self) -> &ObjectStoreUrl {
+        &self.physical
+    }
+
+    pub(crate) fn table_url(&self) -> &ObjectStoreUrl {
+        &self.table
+    }
+
+    fn ensure_registered(&self, runtime: &RuntimeEnv, root_store: Arc<dyn ObjectStore>) {
+        if runtime.object_store(&self.table).is_err() {
+            let bucket_already_registered = if runtime.object_store(&self.bucket).is_ok() {
+                true
+            } else if let Some(existing) =
+                runtime.register_object_store(self.bucket.as_ref(), Arc::clone(&root_store))
+            {
+                // Another first registration won the race. Preserve its marker rather than
+                // replacing it with this table's store.
+                runtime.register_object_store(self.bucket.as_ref(), existing);
+                true
+            } else {
+                false
+            };
+
+            if bucket_already_registered && runtime.object_store(&self.collision).is_err() {
+                runtime.register_object_store(self.collision.as_ref(), Arc::clone(&root_store));
+            }
+            runtime.register_object_store(self.table.as_ref(), Arc::clone(&root_store));
+        }
+
+        if runtime.object_store(&self.physical).is_err() {
+            runtime.register_object_store(self.physical.as_ref(), root_store);
+        }
+    }
+
+    pub(crate) fn should_use_table_store(&self, runtime: &RuntimeEnv) -> bool {
+        if runtime.object_store(&self.table).is_err()
+            || runtime.object_store(&self.collision).is_err()
+        {
+            return false;
+        }
+
+        let (Ok(physical_store), Ok(first_table_store)) = (
+            runtime.object_store(&self.physical),
+            runtime.object_store(&self.bucket),
+        ) else {
+            return false;
+        };
+
+        Arc::ptr_eq(&physical_store, &first_table_store)
+    }
 }
 
 /// Create a default [`DeltaSessionContext`], a DataFusion session pre-configured with the
@@ -92,20 +151,21 @@ pub fn create_session_state_with_spill_config(
 }
 
 pub(crate) trait DeltaSessionExt: DataFusionSession {
-    /// Ensure the session's `RuntimeEnv` has the object store registered under both its physical
-    /// root URL and a unique per-table URL.
+    /// Ensure the session's `RuntimeEnv` has the object store registered under its physical root
+    /// URL and the synthetic table, bucket, and collision keys used by the newer table provider.
     ///
     /// Pass the table's long-lived store, never an operation-scoped one: the session outlives
     /// the scope, and a scoped store refuses every call once its scope is closed.
     ///
-    /// This method is idempotent and will not overwrite existing object store mappings.
+    /// This method is idempotent and will not overwrite existing physical or table mappings.
     ///
     /// Note: this is a best-effort "check then register" helper and is not atomic. Concurrent
     /// callers may race and register the same mapping multiple times (typically benign).
     ///
-    /// If the session already has a (stale/incorrect) object store registered for either URL, this
-    /// method will not replace it; callers must explicitly override the mapping via
-    /// `RuntimeEnv::register_object_store`.
+    /// A table mapping is never replaced, so reopening the same root with refreshed credentials
+    /// keeps the first store. Callers can explicitly override all scans for the physical authority
+    /// via `RuntimeEnv::register_object_store`; that physical override takes precedence over
+    /// per-table collision routing.
     fn ensure_object_store_registered(&self, log_store: &dyn LogStore) -> DeltaResult<()>;
 
     /// Ensure the session's `RuntimeEnv` has a per-table, prefixed object store registered.
@@ -140,31 +200,8 @@ where
 {
     fn ensure_object_store_registered(&self, log_store: &dyn LogStore) -> DeltaResult<()> {
         let runtime = self.runtime_env();
-        let physical_url = log_store.root_url().as_object_store_url();
-        let table_url = table_object_store_url(log_store)?;
-        let root_store = log_store.root_object_store();
-
-        if runtime.object_store(&table_url).is_err() {
-            let physical_store = runtime.object_store(&physical_url).ok();
-            let marker_url = object_store_bucket_marker_url(&physical_url)?;
-            let marker_store = physical_store.unwrap_or_else(|| Arc::clone(&root_store));
-            let bucket_already_registered = runtime
-                .register_object_store(marker_url.as_ref(), Arc::clone(&marker_store))
-                .is_some();
-
-            let table_store = if bucket_already_registered {
-                let collision_url = object_store_collision_url(&physical_url)?;
-                runtime.register_object_store(collision_url.as_ref(), Arc::clone(&root_store));
-                root_store.clone()
-            } else {
-                marker_store
-            };
-            runtime.register_object_store(table_url.as_ref(), table_store);
-        }
-
-        if runtime.object_store(&physical_url).is_err() {
-            runtime.register_object_store(physical_url.as_ref(), root_store);
-        }
+        TableObjectStoreRegistry::try_new(log_store)?
+            .ensure_registered(runtime.as_ref(), log_store.root_object_store());
         Ok(())
     }
 }
@@ -463,6 +500,9 @@ mod tests {
 
     use std::sync::atomic::{AtomicUsize, Ordering};
 
+    use object_store::memory::InMemory;
+
+    use crate::logstore::{LogStoreRef, StorageConfig, logstore_with};
     use crate::test_utils::datafusion::{WrapperSession, make_test_scalar_udf};
 
     const TEST_UDF_NAME: &str = "delta_rs_test_udf";
@@ -494,6 +534,12 @@ mod tests {
         }
     }
 
+    fn memory_log_store(store: Arc<dyn ObjectStore>, path: &str) -> LogStoreRef {
+        let location =
+            Url::parse(&format!("memory://same-bucket/{path}")).expect("valid in-memory table URL");
+        logstore_with(store, &location, StorageConfig::default()).expect("valid log store")
+    }
+
     #[test]
     fn ensure_object_store_registered_is_idempotent() {
         let table = crate::DeltaTable::new_in_memory();
@@ -508,8 +554,158 @@ mod tests {
 
         let url = table.log_store().root_url().as_object_store_url();
         assert!(session.runtime_env().object_store(&url).is_ok());
-        let table_url = table_object_store_url(table.log_store().as_ref()).unwrap();
-        assert!(session.runtime_env().object_store(&table_url).is_ok());
+        let registry = TableObjectStoreRegistry::try_new(table.log_store().as_ref()).unwrap();
+        assert!(
+            session
+                .runtime_env()
+                .object_store(registry.table_url())
+                .is_ok()
+        );
+        assert!(
+            session
+                .runtime_env()
+                .object_store(&registry.collision)
+                .is_err(),
+            "registering the same table twice must not create a collision"
+        );
+    }
+
+    #[test]
+    fn table_object_store_keys_losslessly_encode_the_root_url() {
+        let shared: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+        let nested = memory_log_store(Arc::clone(&shared), "a/b");
+        let dashed = memory_log_store(shared, "a-b");
+
+        let nested = TableObjectStoreRegistry::try_new(nested.as_ref()).unwrap();
+        let dashed = TableObjectStoreRegistry::try_new(dashed.as_ref()).unwrap();
+
+        assert_ne!(nested.table_url(), dashed.table_url());
+        assert_eq!(nested.physical_url(), dashed.physical_url());
+    }
+
+    #[test]
+    fn same_store_tables_create_compatible_collision_entries() {
+        let shared: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+        let first = memory_log_store(Arc::clone(&shared), "a");
+        let second = memory_log_store(Arc::clone(&shared), "b");
+        let first_registry = TableObjectStoreRegistry::try_new(first.as_ref()).unwrap();
+        let second_registry = TableObjectStoreRegistry::try_new(second.as_ref()).unwrap();
+        let session = create_session().state();
+
+        session
+            .ensure_object_store_registered(first.as_ref())
+            .unwrap();
+        session
+            .ensure_object_store_registered(second.as_ref())
+            .unwrap();
+
+        assert!(
+            session
+                .runtime_env()
+                .object_store(&first_registry.collision)
+                .is_ok()
+        );
+        assert!(first_registry.should_use_table_store(session.runtime_env()));
+        assert!(second_registry.should_use_table_store(session.runtime_env()));
+        for registry in [&first_registry, &second_registry] {
+            let registered = session
+                .runtime_env()
+                .object_store(registry.table_url())
+                .unwrap();
+            assert!(Arc::ptr_eq(&registered, &shared));
+        }
+    }
+
+    #[test]
+    fn re_registering_a_table_does_not_replace_its_store() {
+        let first = memory_log_store(Arc::new(InMemory::new()), "a");
+        let refreshed = memory_log_store(Arc::new(InMemory::new()), "a");
+        let first_store = first.root_object_store();
+        let refreshed_store = refreshed.root_object_store();
+        let registry = TableObjectStoreRegistry::try_new(first.as_ref()).unwrap();
+        let session = create_session().state();
+
+        session
+            .ensure_object_store_registered(first.as_ref())
+            .unwrap();
+        session
+            .ensure_object_store_registered(refreshed.as_ref())
+            .unwrap();
+
+        let registered = session
+            .runtime_env()
+            .object_store(registry.table_url())
+            .unwrap();
+        assert!(Arc::ptr_eq(&registered, &first_store));
+        assert!(!Arc::ptr_eq(&registered, &refreshed_store));
+    }
+
+    fn assert_physical_override_takes_precedence(register_before_tables: bool) {
+        let first = memory_log_store(Arc::new(InMemory::new()), "a");
+        let second = memory_log_store(Arc::new(InMemory::new()), "b");
+        let registry = TableObjectStoreRegistry::try_new(first.as_ref()).unwrap();
+        let session = create_session().state();
+        let override_store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+
+        if register_before_tables {
+            session.runtime_env().register_object_store(
+                registry.physical_url().as_ref(),
+                Arc::clone(&override_store),
+            );
+        }
+        session
+            .ensure_object_store_registered(first.as_ref())
+            .unwrap();
+        session
+            .ensure_object_store_registered(second.as_ref())
+            .unwrap();
+        if !register_before_tables {
+            session.runtime_env().register_object_store(
+                registry.physical_url().as_ref(),
+                Arc::clone(&override_store),
+            );
+        }
+
+        let physical = session
+            .runtime_env()
+            .object_store(registry.physical_url())
+            .unwrap();
+        assert!(Arc::ptr_eq(&physical, &override_store));
+        assert!(!registry.should_use_table_store(session.runtime_env()));
+    }
+
+    #[test]
+    fn physical_override_registered_before_tables_takes_precedence() {
+        assert_physical_override_takes_precedence(true);
+    }
+
+    #[test]
+    fn physical_override_registered_after_tables_takes_precedence() {
+        assert_physical_override_takes_precedence(false);
+    }
+
+    #[test]
+    fn unregistered_third_table_does_not_use_a_table_key() {
+        let first = memory_log_store(Arc::new(InMemory::new()), "a");
+        let second = memory_log_store(Arc::new(InMemory::new()), "b");
+        let third = memory_log_store(Arc::new(InMemory::new()), "c");
+        let third_registry = TableObjectStoreRegistry::try_new(third.as_ref()).unwrap();
+        let session = create_session().state();
+
+        session
+            .ensure_object_store_registered(first.as_ref())
+            .unwrap();
+        session
+            .ensure_object_store_registered(second.as_ref())
+            .unwrap();
+
+        assert!(
+            session
+                .runtime_env()
+                .object_store(third_registry.table_url())
+                .is_err()
+        );
+        assert!(!third_registry.should_use_table_store(session.runtime_env()));
     }
 
     #[test]
