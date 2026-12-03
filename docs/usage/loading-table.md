@@ -306,9 +306,11 @@ or
 | Environment Variable | Description |
 |---------------------|-------------|
 | `UNITY_ALLOW_HTTP_URL` | Allow HTTP URLs (e.g., http://localhost:8080) for testing |
-| `UNITY_CREDENTIAL_OPERATION` | Temporary credential operation for `uc://` opens: `read` or `read_write` |
+| `UNITY_CREDENTIAL_OPERATION` | Temporary credential operation for `uc://` opens and DataFusion catalog/schema providers: `read` or `read_write` |
 
 `UNITY_CREDENTIAL_OPERATION` is case-insensitive. Set it to `read` to request only READ
 temporary credentials, without first attempting READ_WRITE. The default, `read_write`, requests
 READ_WRITE and falls back to READ if that request is rejected, preserving support for table writes.
-The equivalent storage option is `unity_credential_operation`.
+The equivalent storage option is `unity_credential_operation`. Use `read` only for read-only
+workloads. Writes to storage and catalog-managed commits attempted with READ-scoped credentials
+will fail at the object store or during the commit.

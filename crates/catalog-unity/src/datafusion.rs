@@ -264,3 +264,107 @@ impl SchemaProvider for UnitySchemaProvider {
         self.table_names.contains(&name.to_string())
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::UnityCatalogBuilder;
+    use deltalake_test::utils::TestTables;
+    use httpmock::prelude::*;
+    use serde_json::json;
+    use std::collections::HashMap;
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn test_unity_schema_provider_with_read_credentials_requests_only_read() {
+        let server = MockServer::start_async().await;
+        let location = reqwest::Url::from_file_path(TestTables::Simple.as_path())
+            .unwrap()
+            .to_string();
+        let summaries_mock = server
+            .mock_async(|when, then| {
+                when.method(GET)
+                    .path("/api/2.1/unity-catalog/table-summaries")
+                    .query_param("catalog_name", "catalog")
+                    .query_param("schema_name_pattern", "schema");
+                then.status(200).json_body(json!({
+                    "tables": [{
+                        "full_name": "catalog.schema.table",
+                        "table_type": "EXTERNAL"
+                    }]
+                }));
+            })
+            .await;
+        let table_mock = server
+            .mock_async(|when, then| {
+                when.method(GET)
+                    .path("/api/2.1/unity-catalog/tables/catalog.schema.table");
+                then.status(200).json_body(json!({
+                    "name": "table",
+                    "catalog_name": "catalog",
+                    "schema_name": "schema",
+                    "table_type": "EXTERNAL",
+                    "data_source_format": "DELTA",
+                    "columns": [],
+                    "storage_location": location,
+                    "comment": null,
+                    "properties": {},
+                    "created_at": 0,
+                    "updated_at": 0,
+                    "table_id": "table-id"
+                }));
+            })
+            .await;
+        let read_mock = server
+            .mock_async(|when, then| {
+                when.method(POST)
+                    .path("/api/2.1/unity-catalog/temporary-table-credentials")
+                    .json_body(json!({
+                        "table_id": "table-id",
+                        "operation": "READ"
+                    }));
+                then.status(200).json_body(json!({
+                    "aws_temp_credentials": null,
+                    "azure_user_delegation_sas": null,
+                    "gcp_oauth_token": null,
+                    "r2_temp_credentials": null,
+                    "expiration_time": null,
+                    "url": location
+                }));
+            })
+            .await;
+        let read_write_mock = server
+            .mock_async(|when, then| {
+                when.method(POST)
+                    .path("/api/2.1/unity-catalog/temporary-table-credentials")
+                    .json_body(json!({
+                        "table_id": "table-id",
+                        "operation": "READ_WRITE"
+                    }));
+                then.status(500);
+            })
+            .await;
+        let options = HashMap::from([
+            ("unity_workspace_url".to_string(), server.base_url()),
+            ("unity_access_token".to_string(), "token".to_string()),
+            ("unity_allow_http_url".to_string(), "true".to_string()),
+            ("unity_credential_operation".to_string(), "read".to_string()),
+        ]);
+        let client = Arc::new(
+            UnityCatalogBuilder::from_env()
+                .try_with_options(&options)
+                .unwrap()
+                .build()
+                .unwrap(),
+        );
+
+        let provider = UnitySchemaProvider::try_new(client, "catalog", "schema")
+            .await
+            .unwrap();
+        assert!(provider.table("table").await.unwrap().is_some());
+
+        summaries_mock.assert_async().await;
+        table_mock.assert_async().await;
+        read_mock.assert_async().await;
+        assert_eq!(read_write_mock.calls_async().await, 0);
+    }
+}
