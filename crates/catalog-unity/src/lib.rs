@@ -30,7 +30,7 @@ use crate::credential::{
 use crate::models::{
     ErrorResponse, GetSchemaResponse, GetTableResponse, ListCatalogsResponse, ListSchemasResponse,
     ListTableSummariesResponse, Table, TableSummary, TableTempCredentialsResponse, TableType,
-    TemporaryTableCredentialsRequest, TokenErrorResponse,
+    TemporaryTableCredentials, TemporaryTableCredentialsRequest, TokenErrorResponse,
 };
 use crate::sorted_listing::SortedListingStore;
 
@@ -154,6 +154,15 @@ pub enum UnityCatalogError {
 
     #[error("Error received from Unity Catalog: {0}")]
     UnityCatalogApiError(#[from] unity_catalog_delta_client_api::Error),
+
+    /// Invalid temporary credential operation
+    #[error(
+        "Invalid value '{value}' for unity_credential_operation; expected 'read' or 'read_write'"
+    )]
+    InvalidCredentialOperation {
+        /// Invalid configuration value
+        value: String,
+    },
 }
 
 impl From<ErrorResponse> for UnityCatalogError {
@@ -186,6 +195,29 @@ impl From<UnityCatalogError> for DeltaTableError {
     fn from(value: UnityCatalogError) -> Self {
         DeltaTableError::GenericError {
             source: Box::new(value),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+enum CredentialOperation {
+    Read,
+    #[default]
+    ReadWrite,
+}
+
+impl FromStr for CredentialOperation {
+    type Err = UnityCatalogError;
+
+    fn from_str(value: &str) -> Result<Self, Self::Err> {
+        if value.eq_ignore_ascii_case("read") {
+            Ok(Self::Read)
+        } else if value.eq_ignore_ascii_case("read_write") {
+            Ok(Self::ReadWrite)
+        } else {
+            Err(UnityCatalogError::InvalidCredentialOperation {
+                value: value.to_string(),
+            })
         }
     }
 }
@@ -293,6 +325,16 @@ pub enum UnityCatalogConfigKey {
     /// Supported keys:
     /// - `unity_allow_http_url`
     AllowHttpUrl,
+
+    /// Temporary credential operation for `uc://` table opens.
+    ///
+    /// Supported keys:
+    /// - `unity_credential_operation`
+    ///
+    /// Supported values are `read`, which requests only READ credentials, and
+    /// `read_write`, which requests READ_WRITE credentials and falls back to READ.
+    /// Values are case-insensitive and the default is `read_write`.
+    CredentialOperation,
 }
 
 impl FromStr for UnityCatalogConfigKey {
@@ -339,6 +381,7 @@ impl FromStr for UnityCatalogConfigKey {
             | "databricks_workspace_url"
             | "databricks_host" => Ok(UnityCatalogConfigKey::WorkspaceUrl),
             "allow_http_url" | "unity_allow_http_url" => Ok(UnityCatalogConfigKey::AllowHttpUrl),
+            "unity_credential_operation" => Ok(UnityCatalogConfigKey::CredentialOperation),
             _ => Err(DataCatalogError::UnknownConfigKey {
                 catalog: "unity",
                 key: s.to_string(),
@@ -357,6 +400,7 @@ impl AsRef<str> for UnityCatalogConfigKey {
             UnityCatalogConfigKey::AuthorityId => "unity_authority_id",
             UnityCatalogConfigKey::ClientId => "unity_client_id",
             UnityCatalogConfigKey::ClientSecret => "unity_client_secret",
+            UnityCatalogConfigKey::CredentialOperation => "unity_credential_operation",
             UnityCatalogConfigKey::FederatedTokenFile => "unity_federated_token_file",
             UnityCatalogConfigKey::Host => "databricks_host",
             UnityCatalogConfigKey::MsiEndpoint => "unity_msi_endpoint",
@@ -421,6 +465,10 @@ pub struct UnityCatalogBuilder {
     #[builder(default)]
     allow_http_url: bool,
 
+    /// Temporary credential operation used for `uc://` table opens
+    #[builder(default = "read_write".to_string(), setter(into))]
+    credential_operation: String,
+
     /// Retry config
     #[builder(default)]
     #[allow(dead_code)]
@@ -450,6 +498,7 @@ impl UnityCatalogBuilder {
             }
             UnityCatalogConfigKey::ClientId => self.client_id = Some(value.into()),
             UnityCatalogConfigKey::ClientSecret => self.client_secret = Some(value.into()),
+            UnityCatalogConfigKey::CredentialOperation => self.credential_operation = value.into(),
             UnityCatalogConfigKey::AuthorityId => self.authority_id = Some(value.into()),
             UnityCatalogConfigKey::AuthorityHost => self.authority_host = Some(value.into()),
             UnityCatalogConfigKey::Host => self.workspace_url = Some(value.into()),
@@ -574,40 +623,11 @@ impl UnityCatalogBuilder {
         let storage_location = unity_catalog
             .get_table_storage_location(Some(catalog_id.to_string()), database_name, table_name)
             .await?;
-        // Attempt to get read/write permissions to begin with.
-        let temp_creds_res = unity_catalog
-            .get_temp_table_credentials_with_permission(
-                catalog_id,
-                database_name,
-                table_name,
-                "READ_WRITE",
-            )
-            .await?;
-        let credentials = match temp_creds_res {
-            TableTempCredentialsResponse::Success(temp_creds) => temp_creds
-                .get_credentials()
-                .ok_or_else(|| UnityCatalogError::MissingCredential)?,
-            TableTempCredentialsResponse::Error(rw_error) => {
-                // If that fails attempt to get just read permissions.
-                match unity_catalog
-                    .get_temp_table_credentials(catalog_id, database_name, table_name)
-                    .await?
-                {
-                    TableTempCredentialsResponse::Success(temp_creds) => temp_creds
-                        .get_credentials()
-                        .ok_or_else(|| UnityCatalogError::MissingCredential)?,
-                    TableTempCredentialsResponse::Error(read_error) => {
-                        return Err(UnityCatalogError::TemporaryCredentialsFetchFailure {
-                            error_code: read_error.error_code,
-                            message: format!(
-                                "READ_WRITE failed: {}. READ failed: {}",
-                                rw_error.message, read_error.message
-                            ),
-                        });
-                    }
-                }
-            }
-        };
+        let credentials = unity_catalog
+            .get_configured_temp_table_credentials(catalog_id, database_name, table_name)
+            .await?
+            .get_credentials()
+            .ok_or_else(|| UnityCatalogError::MissingCredential)?;
         Ok((storage_location, credentials))
     }
 
@@ -663,6 +683,10 @@ impl UnityCatalogBuilder {
 
     /// Build an instance of [`UnityCatalog`]
     pub fn build(mut self) -> DataCatalogResult<UnityCatalog> {
+        let credential_operation = self
+            .credential_operation
+            .parse()
+            .map_err(DataCatalogError::from)?;
         let credential = self
             .get_credential_provider()
             .ok_or(UnityCatalogError::MissingCredential)?;
@@ -701,6 +725,7 @@ impl UnityCatalogBuilder {
             update_client,
             workspace_url,
             credential,
+            credential_operation,
             table_cache: DashMap::new(),
         })
     }
@@ -712,6 +737,7 @@ pub struct UnityCatalog {
     cc_client: Option<Arc<UCDeltaTableClient>>,
     update_client: Option<Arc<UCUpdateTableRestClient>>,
     credential: CredentialProvider,
+    credential_operation: CredentialOperation,
     workspace_url: String,
     table_cache: DashMap<String, GetTableResponse>,
 }
@@ -1055,6 +1081,57 @@ impl UnityCatalog {
 
         Ok(response.json().await?)
     }
+
+    async fn get_configured_temp_table_credentials(
+        &self,
+        catalog_id: &str,
+        database_name: &str,
+        table_name: &str,
+    ) -> Result<TemporaryTableCredentials, UnityCatalogError> {
+        if self.credential_operation == CredentialOperation::Read {
+            return match self
+                .get_temp_table_credentials(catalog_id, database_name, table_name)
+                .await?
+            {
+                TableTempCredentialsResponse::Success(temp_creds) => Ok(temp_creds),
+                TableTempCredentialsResponse::Error(read_error) => {
+                    Err(UnityCatalogError::TemporaryCredentialsFetchFailure {
+                        error_code: read_error.error_code,
+                        message: format!("READ failed: {}", read_error.message),
+                    })
+                }
+            };
+        }
+
+        match self
+            .get_temp_table_credentials_with_permission(
+                catalog_id,
+                database_name,
+                table_name,
+                "READ_WRITE",
+            )
+            .await?
+        {
+            TableTempCredentialsResponse::Success(temp_creds) => Ok(temp_creds),
+            TableTempCredentialsResponse::Error(rw_error) => {
+                match self
+                    .get_temp_table_credentials(catalog_id, database_name, table_name)
+                    .await?
+                {
+                    TableTempCredentialsResponse::Success(temp_creds) => Ok(temp_creds),
+                    TableTempCredentialsResponse::Error(read_error) => {
+                        Err(UnityCatalogError::TemporaryCredentialsFetchFailure {
+                            error_code: read_error.error_code,
+                            message: format!(
+                                "READ_WRITE failed: {}. READ failed: {}",
+                                rw_error.message, read_error.message
+                            ),
+                        })
+                    }
+                }
+            }
+        }
+    }
 }
 
 #[derive(Clone, Default, Debug)]
@@ -1087,9 +1164,14 @@ impl ObjectStoreFactory for UnityCatalogFactory {
                     operation,
                 )
             };
-            let creds = UnityCatalogBuilder::execute_uc_future(
-                credentials(Operation::ReadWrite).or_else(|_| credentials(Operation::Read)),
-            )?
+            let creds = match managed.uc.credential_operation {
+                CredentialOperation::Read => {
+                    UnityCatalogBuilder::execute_uc_future(credentials(Operation::Read))?
+                }
+                CredentialOperation::ReadWrite => UnityCatalogBuilder::execute_uc_future(
+                    credentials(Operation::ReadWrite).or_else(|_| credentials(Operation::Read)),
+                )?,
+            }
             .map_err(UnityCatalogError::from)?;
 
             build_object_store(
@@ -1321,11 +1403,68 @@ impl std::fmt::Debug for UnityCatalog {
 
 #[cfg(test)]
 mod tests {
-    use crate::UnityCatalogBuilder;
     use crate::client::token::TemporaryToken;
     use crate::credential::TokenCredential;
+    use crate::{UnityCatalogBuilder, register_handlers};
+    use deltalake_core::open_table_with_storage_options;
+    use deltalake_test::utils::TestTables;
+    use httpmock::prelude::*;
     use reqwest_middleware::ClientWithMiddleware;
+    use serde_json::json;
     use std::collections::HashMap;
+    use std::sync::{Arc, Mutex};
+
+    fn mock_storage_options(
+        server: &MockServer,
+        credential_operation: Option<&str>,
+    ) -> HashMap<String, String> {
+        let mut options = HashMap::from([
+            ("unity_workspace_url".to_string(), server.base_url()),
+            ("unity_access_token".to_string(), "token".to_string()),
+            ("unity_allow_http_url".to_string(), "true".to_string()),
+        ]);
+        if let Some(operation) = credential_operation {
+            options.insert(
+                "unity_credential_operation".to_string(),
+                operation.to_string(),
+            );
+        }
+        options
+    }
+
+    async fn mock_table<'a>(server: &'a MockServer, location: &str) -> httpmock::Mock<'a> {
+        server
+            .mock_async(|when, then| {
+                when.method(GET)
+                    .path("/api/2.1/unity-catalog/tables/catalog.schema.table");
+                then.status(200).json_body(json!({
+                    "name": "table",
+                    "catalog_name": "catalog",
+                    "schema_name": "schema",
+                    "table_type": "EXTERNAL",
+                    "data_source_format": "DELTA",
+                    "columns": [],
+                    "storage_location": location,
+                    "comment": null,
+                    "properties": {},
+                    "created_at": 0,
+                    "updated_at": 0,
+                    "table_id": "table-id"
+                }));
+            })
+            .await
+    }
+
+    fn temporary_credentials(location: &str) -> serde_json::Value {
+        json!({
+            "aws_temp_credentials": null,
+            "azure_user_delegation_sas": null,
+            "gcp_oauth_token": null,
+            "r2_temp_credentials": null,
+            "expiration_time": null,
+            "url": location
+        })
+    }
 
     #[test]
     fn test_unitycatalogbuilder_with_storage_options() {
@@ -1503,6 +1642,126 @@ mod tests {
                 value
             );
         }
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn test_uc_open_with_read_credentials_requests_only_read() {
+        register_handlers(None);
+        let server = MockServer::start_async().await;
+        let location = reqwest::Url::from_file_path(TestTables::Simple.as_path())
+            .unwrap()
+            .to_string();
+        let table_mock = mock_table(&server, &location).await;
+        let read_mock = server
+            .mock_async(|when, then| {
+                when.method(POST)
+                    .path("/api/2.1/unity-catalog/temporary-table-credentials")
+                    .json_body(json!({
+                        "table_id": "table-id",
+                        "operation": "READ"
+                    }));
+                then.status(200).json_body(temporary_credentials(&location));
+            })
+            .await;
+        let read_write_mock = server
+            .mock_async(|when, then| {
+                when.method(POST)
+                    .path("/api/2.1/unity-catalog/temporary-table-credentials")
+                    .json_body(json!({
+                        "table_id": "table-id",
+                        "operation": "READ_WRITE"
+                    }));
+                then.status(500);
+            })
+            .await;
+
+        open_table_with_storage_options(
+            reqwest::Url::parse("uc://catalog.schema.table").unwrap(),
+            mock_storage_options(&server, Some("ReAd")),
+        )
+        .await
+        .unwrap();
+
+        table_mock.assert_async().await;
+        read_mock.assert_async().await;
+        assert_eq!(read_write_mock.calls_async().await, 0);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn test_uc_open_default_credentials_fall_back_to_read() {
+        register_handlers(None);
+        let server = MockServer::start_async().await;
+        let location = reqwest::Url::from_file_path(TestTables::Simple.as_path())
+            .unwrap()
+            .to_string();
+        let table_mock = mock_table(&server, &location).await;
+        let operations = Arc::new(Mutex::new(Vec::new()));
+        let recorded_operations = Arc::clone(&operations);
+        let credential_location = location.clone();
+        let credentials_mock = server
+            .mock_async(move |when, then| {
+                when.method(POST)
+                    .path("/api/2.1/unity-catalog/temporary-table-credentials");
+                then.respond_with(move |request: &httpmock::HttpMockRequest| {
+                    let body: serde_json::Value =
+                        serde_json::from_slice(request.body_ref()).unwrap();
+                    let operation = body["operation"].as_str().unwrap().to_string();
+                    recorded_operations.lock().unwrap().push(operation.clone());
+
+                    let (status, body) = if operation == "READ_WRITE" {
+                        (
+                            403,
+                            json!({
+                                "error_code": "PERMISSION_DENIED",
+                                "message": "READ_WRITE is not allowed",
+                                "details": []
+                            }),
+                        )
+                    } else {
+                        (200, temporary_credentials(&credential_location))
+                    };
+                    httpmock::HttpMockResponse::builder()
+                        .status(status)
+                        .header("content-type", "application/json")
+                        .body(body.to_string())
+                        .build()
+                });
+            })
+            .await;
+
+        open_table_with_storage_options(
+            reqwest::Url::parse("uc://catalog.schema.table").unwrap(),
+            mock_storage_options(&server, None),
+        )
+        .await
+        .unwrap();
+
+        table_mock.assert_async().await;
+        credentials_mock.assert_calls_async(2).await;
+        assert_eq!(
+            *operations.lock().unwrap(),
+            ["READ_WRITE".to_string(), "READ".to_string()]
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn test_uc_open_rejects_invalid_credential_operation() {
+        register_handlers(None);
+        let server = MockServer::start_async().await;
+
+        let error = open_table_with_storage_options(
+            reqwest::Url::parse("uc://catalog.schema.table").unwrap(),
+            mock_storage_options(&server, Some("write")),
+        )
+        .await
+        .unwrap_err();
+
+        assert!(
+            error.to_string().contains(
+                "Invalid value 'write' for unity_credential_operation; expected 'read' or 'read_write'"
+            ),
+            "unexpected error: {error}"
+        );
     }
 
     #[tokio::test]

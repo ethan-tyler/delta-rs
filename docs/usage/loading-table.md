@@ -306,3 +306,9 @@ or
 | Environment Variable | Description |
 |---------------------|-------------|
 | `UNITY_ALLOW_HTTP_URL` | Allow HTTP URLs (e.g., http://localhost:8080) for testing |
+| `UNITY_CREDENTIAL_OPERATION` | Temporary credential operation for `uc://` opens: `read` or `read_write` |
+
+`UNITY_CREDENTIAL_OPERATION` is case-insensitive. Set it to `read` to request only READ
+temporary credentials, without first attempting READ_WRITE. The default, `read_write`, requests
+READ_WRITE and falls back to READ if that request is rejected, preserving support for table writes.
+The equivalent storage option is `unity_credential_operation`.

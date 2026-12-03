@@ -14,7 +14,7 @@ use tracing::{Level, error, instrument};
 
 use super::models::{
     GetTableResponse, ListCatalogsResponse, ListSchemasResponse, ListTableSummariesResponse, Table,
-    TableTempCredentialsResponse, TableType, TemporaryTableCredentials,
+    TableType, TemporaryTableCredentials,
 };
 use super::{DataCatalogResult, UnityCatalog, UnityCatalogError};
 use deltalake_core::{DeltaTableBuilder, ensure_table_uri};
@@ -189,30 +189,9 @@ impl UnitySchemaProvider {
         } else {
             tracing::event!(Level::DEBUG, "Fetching new credential for {full_path}");
         }
-        match self
-            .client
-            .get_temp_table_credentials_with_permission(catalog, schema, table, "READ_WRITE")
+        self.client
+            .get_configured_temp_table_credentials(catalog, schema, table)
             .await
-        {
-            Ok(TableTempCredentialsResponse::Success(temp_creds)) => Ok(temp_creds),
-            Ok(TableTempCredentialsResponse::Error(rw_error)) => match self
-                .client
-                .get_temp_table_credentials(catalog, schema, table)
-                .await?
-            {
-                TableTempCredentialsResponse::Success(temp_creds) => Ok(temp_creds),
-                TableTempCredentialsResponse::Error(read_error) => {
-                    Err(UnityCatalogError::TemporaryCredentialsFetchFailure {
-                        error_code: read_error.error_code,
-                        message: format!(
-                            "READ_WRITE failed: {}. READ failed: {}",
-                            rw_error.message, read_error.message
-                        ),
-                    })
-                }
-            },
-            Err(err) => Err(err),
-        }
     }
 }
 
