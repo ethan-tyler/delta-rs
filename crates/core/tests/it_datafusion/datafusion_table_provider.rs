@@ -358,24 +358,31 @@ async fn test_null_partition_dictionary_holds_one_value_per_file() -> TestResult
 #[tokio::test]
 async fn test_column_mapping() -> TestResult<()> {
     let (snapshot, session) = scan_dat("column_mapping").await?;
+    session
+        .state_ref()
+        .write()
+        .config_mut()
+        .options_mut()
+        .execution
+        .parquet
+        .pushdown_filters = true;
     let provider = DeltaScanNext::builder()
         .with_snapshot(snapshot.clone())
         .await?;
 
-    let plan = provider.scan(&session.state(), None, &[], None).await?;
+    let filter = col("new_int").gt(lit(200_i64));
+    let plan = provider
+        .scan(&session.state(), None, &[filter], None)
+        .await?;
     let batches: Vec<_> = collect_plan(plan, &session).await?;
     let expected = vec![
         "+--------+---------+------------+",
         "| letter | new_int | date       |",
         "+--------+---------+------------+",
-        "| a      | 25      | 2017-05-01 |",
-        "| a      | 25      | 2017-05-01 |",
         "| a      | 604     | 1997-01-01 |",
         "| a      | 604     | 1997-01-01 |",
         "| a      | 692     | 2017-09-01 |",
         "| a      | 692     | 2017-09-01 |",
-        "| a      | 95      | 1983-04-01 |",
-        "| a      | 95      | 1983-04-01 |",
         "| b      | 228     | 1978-12-01 |",
         "| b      | 228     | 1978-12-01 |",
         "+--------+---------+------------+",
@@ -427,9 +434,20 @@ async fn test_column_mapping() -> TestResult<()> {
 #[tokio::test]
 async fn test_deletion_vectors() -> TestResult<()> {
     let (snapshot, session) = scan_dat("deletion_vectors").await?;
+    session
+        .state_ref()
+        .write()
+        .config_mut()
+        .options_mut()
+        .execution
+        .parquet
+        .pushdown_filters = true;
     let provider = DeltaScanNext::builder().with_snapshot(snapshot).await?;
 
-    let plan = provider.scan(&session.state(), None, &[], None).await?;
+    let filter = col("int").gt(lit(0_i64));
+    let plan = provider
+        .scan(&session.state(), None, &[filter], None)
+        .await?;
     let batches: Vec<_> = collect_plan(plan, &session).await?;
     let expected = vec![
         "+--------+-----+------------+",

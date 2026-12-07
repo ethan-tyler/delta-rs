@@ -211,7 +211,15 @@ pub(super) async fn execution_plan(
         ))
     });
 
-    get_data_scan_plan(session, scan_plan, replayed, limit, file_pruner).await
+    get_data_scan_plan(
+        session,
+        scan_plan,
+        replayed,
+        limit,
+        file_pruner,
+        config.enable_parquet_pushdown,
+    )
+    .await
 }
 
 /// Load deletion-vector keep masks for the selected files.
@@ -547,6 +555,7 @@ async fn get_data_scan_plan(
     replayed: ReplayedScanFiles,
     limit: Option<usize>,
     file_pruner: Option<Arc<RuntimeScanFilePruner>>,
+    enable_parquet_pushdown: bool,
 ) -> Result<Arc<dyn ExecutionPlan>> {
     let ReplayedScanFiles {
         files,
@@ -722,6 +731,7 @@ async fn get_data_scan_plan(
         limit,
         &file_id_field,
         predicate,
+        enable_parquet_pushdown,
         file_pruner.as_ref().map(|pruner| pruner.predicate()),
     )
     .await?;
@@ -951,10 +961,11 @@ async fn get_read_plan(
     limit: Option<usize>,
     file_id_field: &FieldRef,
     predicate: Option<&Expr>,
+    enable_parquet_pushdown: bool,
     // Skips the files that the runtime file filter does not keep, see `RuntimeScanFilePruner`.
-    // `predicate` is not set when the table has deletion vectors, because it can remove single
-    // rows, and the deletion vector of a file must see all rows of that file. This predicate is
-    // always set, because it keeps or removes a file with all its rows.
+    // `predicate` is not set when any selected file has a deletion vector, because it can remove
+    // individual rows and each deletion vector must see every physical row of its file. This
+    // file predicate remains safe because it keeps or removes a file with all of its rows.
     file_predicate: Option<Arc<dyn PhysicalExpr>>,
 ) -> Result<Arc<dyn ExecutionPlan>> {
     let mut plans = Vec::new();
@@ -968,7 +979,7 @@ async fn get_read_plan(
 
     let pq_options = crate::datafile::ReaderProperties::default().to_table_parquet_options(state);
     let metadata_size_hint = pq_options.global.metadata_size_hint;
-    let pushdown_filters = pq_options.global.pushdown_filters;
+    let pushdown_filters = pq_options.global.pushdown_filters && enable_parquet_pushdown;
 
     let mut full_read_schema = SchemaBuilder::from(parquet_read_schema.as_ref().clone());
     full_read_schema.push(file_id_field.as_ref().clone().with_nullable(true));
@@ -1934,6 +1945,7 @@ mod tests {
             None,
             &file_id_field,
             None,
+            true,
             None,
         )
         .await?;
@@ -1958,6 +1970,7 @@ mod tests {
             Some(1),
             &file_id_field,
             None,
+            true,
             None,
         )
         .await?;
@@ -1987,6 +2000,7 @@ mod tests {
             Some(1),
             &file_id_field,
             None,
+            true,
             None,
         )
         .await?;
@@ -2062,6 +2076,7 @@ mod tests {
             None,
             &file_id_field,
             None,
+            true,
             None,
         )
         .await?;
@@ -2101,6 +2116,7 @@ mod tests {
             None,
             &file_id_field,
             None,
+            true,
             None,
         )
         .await?;
@@ -2289,6 +2305,7 @@ mod tests {
             None,
             &file_id_field,
             None,
+            true,
             None,
         )
         .await?;
@@ -2354,6 +2371,7 @@ mod tests {
             None,
             &file_id_field,
             Some(&predicate),
+            true,
             None,
         )
         .await?;
@@ -2418,6 +2436,7 @@ mod tests {
             None,
             &file_id_field,
             Some(&predicate),
+            true,
             None,
         )
         .await?;
@@ -2495,6 +2514,7 @@ mod tests {
             None,
             &file_id_field,
             Some(&predicate),
+            true,
             None,
         )
         .await?;
@@ -2569,6 +2589,7 @@ mod tests {
             None,
             &file_id_field,
             Some(&predicate),
+            true,
             None,
         )
         .await?;
@@ -2644,6 +2665,7 @@ mod tests {
             None,
             &file_id_field,
             Some(&predicate),
+            true,
             None,
         )
         .await?;
@@ -2731,6 +2753,7 @@ mod tests {
             None,
             &file_id_field,
             Some(&predicate),
+            true,
             None,
         )
         .await?;

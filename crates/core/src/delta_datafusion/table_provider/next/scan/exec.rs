@@ -19,10 +19,11 @@ use datafusion::common::tree_node::TreeNodeRecursion;
 use datafusion::common::{
     ColumnStatistics, HashMap, exec_err, internal_datafusion_err, internal_err, plan_err,
 };
+use datafusion::datasource::physical_plan::ParquetSource;
 use datafusion::execution::{RecordBatchStream, SendableRecordBatchStream, TaskContext};
 use datafusion::physical_expr::expressions::Column;
-use datafusion::physical_expr::utils::collect_columns;
-use datafusion::physical_expr::{Distribution, EquivalenceProperties};
+use datafusion::physical_expr::utils::{collect_columns, split_conjunction};
+use datafusion::physical_expr::{Distribution, DynamicFilterTracking, EquivalenceProperties};
 use datafusion::physical_plan::execution_plan::{CardinalityEffect, PlanProperties};
 use datafusion::physical_plan::filter_pushdown::{FilterDescription, FilterPushdownPhase};
 use datafusion::physical_plan::metrics::{BaselineMetrics, ExecutionPlanMetricsSet, MetricsSet};
@@ -34,7 +35,9 @@ use datafusion::physical_plan::{
     union::UnionExec,
 };
 use datafusion::scalar::ScalarValue;
-use datafusion_datasource::{file_scan_config::FileScanConfig, source::DataSourceExec};
+use datafusion_datasource::{
+    file::FileSource as _, file_scan_config::FileScanConfig, source::DataSourceExec,
+};
 use datafusion_physical_expr_adapter::PhysicalExprAdapterFactory;
 use delta_kernel::schema::DataType as KernelDataType;
 use delta_kernel::table_features::TableFeature;
@@ -223,6 +226,41 @@ impl DeltaScanExec {
 
     fn has_deletion_vectors(&self) -> bool {
         self.dv_state.is_present()
+    }
+
+    fn parquet_source_predicates(&self) -> Vec<Arc<dyn PhysicalExpr>> {
+        fn collect(plan: &Arc<dyn ExecutionPlan>, predicates: &mut Vec<Arc<dyn PhysicalExpr>>) {
+            if let Some(exec) = plan.downcast_ref::<DataSourceExec>()
+                && let Some(config) = exec.data_source().downcast_ref::<FileScanConfig>()
+                && let Some(source) = config.file_source.downcast_ref::<ParquetSource>()
+                && let Some(predicate) = source.filter()
+            {
+                predicates.push(predicate.clone());
+            }
+            for child in plan.children() {
+                collect(child, predicates);
+            }
+        }
+
+        let mut predicates = Vec::new();
+        collect(&self.input, &mut predicates);
+        predicates
+    }
+
+    fn predicate_is_already_attached(
+        predicate: &Arc<dyn PhysicalExpr>,
+        parquet_source_predicates: &[Arc<dyn PhysicalExpr>],
+    ) -> bool {
+        let conjuncts = split_conjunction(predicate);
+        !parquet_source_predicates.is_empty()
+            && parquet_source_predicates.iter().all(|attached| {
+                let attached_conjuncts = split_conjunction(attached);
+                conjuncts.iter().all(|conjunct| {
+                    attached_conjuncts
+                        .iter()
+                        .any(|attached| attached.as_ref() == conjunct.as_ref())
+                })
+            })
     }
 
     fn validate_dv_child_topology(&self, input: &Arc<dyn ExecutionPlan>) -> Result<()> {
@@ -645,31 +683,15 @@ impl ExecutionPlan for DeltaScanExec {
             ));
         }
 
-        // Provider planning already attached this predicate to the Parquet source for
-        // statistics, page-index, bloom-filter, and optional row-level filtering. Forwarding
-        // the retained inexact FilterExec predicate would AND the same expression onto the
-        // Parquet predicate again.
-        if self.scan_plan.parquet_predicate.is_some() {
-            return Ok(FilterDescription::all_unsupported(
-                &parent_filters,
-                &self.children(),
-            ));
-        }
-
-        // Parent filters are bound against the logical output schema. For column mapped tables
-        // the child parquet schema uses physical column names, so pushing the parent filter
-        // through this exec again can rewrite it against the wrong child field. Provider level
-        // predicate planning already handles the safe parquet pushdown path for these tables.
-        if self
+        // Parent filters are bound against the logical output schema. For column mapped tables,
+        // keep static filters at this boundary unless provider planning already attached their
+        // physical form. Dynamic filters still use the adapter below so TopK and join filters can
+        // reach Parquet when their columns are available.
+        let has_column_mapping = self
             .scan_plan
             .table_configuration()
-            .is_feature_enabled(&TableFeature::ColumnMapping)
-        {
-            return Ok(FilterDescription::all_unsupported(
-                &parent_filters,
-                &self.children(),
-            ));
-        }
+            .is_feature_enabled(&TableFeature::ColumnMapping);
+        let parquet_source_predicates = self.parquet_source_predicates();
 
         let adapter_factory = DeltaPhysicalExprAdapterFactory;
         let adapted_filters = adapter_factory
@@ -681,6 +703,8 @@ impl ExecutionPlan for DeltaScanExec {
                 parent_filters
                     .iter()
                     .map(|filter| {
+                        let contains_dynamic_filter =
+                            DynamicFilterTracking::classify(filter).contains_dynamic_filter();
                         if self.references_delta_materialized_column(filter) {
                             // DataFusion has no public API for mixed parent filter support.
                             // Pass an impossible child column to `from_children`; DataFusion
@@ -690,7 +714,20 @@ impl ExecutionPlan for DeltaScanExec {
                                 usize::MAX,
                             )) as Arc<dyn PhysicalExpr>)
                         } else {
-                            adapter.rewrite(Arc::clone(filter))
+                            let adapted = adapter.rewrite(Arc::clone(filter))?;
+                            if !contains_dynamic_filter
+                                && (Self::predicate_is_already_attached(
+                                    &adapted,
+                                    &parquet_source_predicates,
+                                ) || has_column_mapping)
+                            {
+                                Ok(Arc::new(Column::new(
+                                    DELTA_MATERIALIZED_PUSHDOWN_SENTINEL,
+                                    usize::MAX,
+                                )) as Arc<dyn PhysicalExpr>)
+                            } else {
+                                Ok(adapted)
+                            }
                         }
                     })
                     .collect::<Result<Vec<_>>>()
@@ -1094,6 +1131,7 @@ mod tests {
     };
     use datafusion_datasource::{
         FileRange,
+        file::FileSource as _,
         file_groups::FileGroup,
         file_scan_config::{FileScanConfig, FileScanConfigBuilder},
         source::DataSourceExec,
@@ -1107,6 +1145,43 @@ mod tests {
         },
         test_utils::{TestResult, TestTables, open_fs_path},
     };
+
+    fn metric_sum(plan: &Arc<dyn ExecutionPlan>, name: &str) -> usize {
+        let own = plan
+            .metrics()
+            .map(|metrics| {
+                metrics
+                    .iter()
+                    .filter(|metric| metric.value().name() == name)
+                    .map(|metric| match metric.value() {
+                        MetricValue::PruningMetrics {
+                            pruning_metrics, ..
+                        } => pruning_metrics.pruned(),
+                        value => value.as_usize(),
+                    })
+                    .sum::<usize>()
+            })
+            .unwrap_or_default();
+        own + plan
+            .children()
+            .into_iter()
+            .map(|child| metric_sum(child, name))
+            .sum::<usize>()
+    }
+
+    fn parquet_predicate_count(plan: &Arc<dyn ExecutionPlan>) -> usize {
+        let own = plan
+            .downcast_ref::<DataSourceExec>()
+            .and_then(|exec| exec.data_source().downcast_ref::<FileScanConfig>())
+            .and_then(|config| config.file_source.downcast_ref::<ParquetSource>())
+            .and_then(ParquetSource::filter)
+            .is_some() as usize;
+        own + plan
+            .children()
+            .into_iter()
+            .map(parquet_predicate_count)
+            .sum::<usize>()
+    }
 
     #[tokio::test]
     async fn test_scan_nested() -> TestResult {
@@ -2236,7 +2311,12 @@ mod tests {
                 "size": std::fs::metadata(dir.path().join(&path))?.len(),
                 "modificationTime": 0,
                 "dataChange": true,
-                "stats": json!({"numRecords": ids.len()}).to_string(),
+                "stats": json!({
+                    "numRecords": ids.len(),
+                    "minValues": {"id": ids.first()},
+                    "maxValues": {"id": ids.last()},
+                    "nullCount": {"id": 0},
+                }).to_string(),
             });
             if file_index == 0 {
                 let dv_path = dir.path().join("dv-0.bin");
@@ -2285,7 +2365,7 @@ mod tests {
         let path = dir.path().join("part-1.parquet");
         let schema = Arc::new(Schema::new(vec![Field::new("id", DataType::Int64, false)]));
         let mut writer = ArrowWriter::try_new(std::fs::File::create(&path)?, schema.clone(), None)?;
-        for ids in [vec![6, 7, 8], vec![9, 10, 11]] {
+        for ids in [vec![7, 7, 7], vec![9, 10, 11]] {
             writer.write(&RecordBatch::try_new(
                 schema.clone(),
                 vec![Arc::new(arrow_array::Int64Array::from(ids))],
@@ -2304,7 +2384,15 @@ mod tests {
             .find(|action| action["add"]["path"] == "part-1.parquet")
             .expect("fixture must contain the non-DV file");
         add["add"]["size"] = serde_json::json!(std::fs::metadata(&path)?.len());
-        add["add"]["stats"] = serde_json::json!(serde_json::json!({"numRecords": 6}).to_string());
+        add["add"]["stats"] = serde_json::json!(
+            serde_json::json!({
+                "numRecords": 6,
+                "minValues": {"id": 7},
+                "maxValues": {"id": 11},
+                "nullCount": {"id": 0},
+            })
+            .to_string()
+        );
         std::fs::write(
             log,
             actions
@@ -2484,29 +2572,19 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_dv_feature_pruning_depends_on_selected_vectors() -> TestResult {
-        fn metric_sum(plan: &Arc<dyn ExecutionPlan>, name: &str) -> usize {
-            let own = plan
-                .metrics()
-                .and_then(|metrics| metrics.sum_by_name(name))
-                .map(|value| match &value {
-                    MetricValue::PruningMetrics {
-                        pruning_metrics, ..
-                    } => pruning_metrics.pruned(),
-                    _ => value.as_usize(),
-                })
-                .unwrap_or_default();
-            own + plan
-                .children()
-                .into_iter()
-                .map(|child| metric_sum(child, name))
-                .sum::<usize>()
-        }
-
+    async fn test_dv_feature_without_selected_vectors_keeps_parquet_pruning() -> TestResult {
         let fixture = physical_dv_fixture_with_prunable_non_dv_file()?;
         let table =
             crate::open_table(url::Url::from_directory_path(fixture.path()).unwrap()).await?;
         let session = Arc::new(create_session().into_inner());
+        session
+            .state_ref()
+            .write()
+            .config_mut()
+            .options_mut()
+            .execution
+            .parquet
+            .pushdown_filters = true;
 
         let without_dv = table
             .table_provider()
@@ -2525,11 +2603,29 @@ mod tests {
             ],
             &without_dv_batches
         );
-        assert!(
-            metric_sum(&without_dv_plan, "row_groups_pruned_statistics") > 0,
-            "the predicate should prune the first row group when selected files have no DVs",
+        assert_eq!(
+            metric_sum(&without_dv_plan, "row_groups_pruned_statistics"),
+            1,
+            "the predicate should prune exactly one row group",
         );
+        assert_eq!(metric_sum(&without_dv_plan, "pushdown_rows_pruned"), 0);
+        Ok(())
+    }
 
+    #[tokio::test]
+    async fn test_selected_deletion_vector_keeps_filtered_results_correct() -> TestResult {
+        let fixture = physical_dv_fixture_with_prunable_non_dv_file()?;
+        let table =
+            crate::open_table(url::Url::from_directory_path(fixture.path()).unwrap()).await?;
+        let session = Arc::new(create_session().into_inner());
+        session
+            .state_ref()
+            .write()
+            .config_mut()
+            .options_mut()
+            .execution
+            .parquet
+            .pushdown_filters = true;
         let with_dv = table
             .table_provider()
             .with_file_paths(["part-0.parquet"])
@@ -2546,7 +2642,75 @@ mod tests {
             ],
             &with_dv_batches
         );
+        Ok(())
+    }
 
+    #[tokio::test]
+    async fn test_mixed_dv_and_non_dv_files_disable_parquet_predicate_conservatively() -> TestResult
+    {
+        let fixture = physical_dv_fixture_with_prunable_non_dv_file()?;
+        let table =
+            crate::open_table(url::Url::from_directory_path(fixture.path()).unwrap()).await?;
+        let session = Arc::new(create_session().into_inner());
+        session
+            .state_ref()
+            .write()
+            .config_mut()
+            .options_mut()
+            .execution
+            .parquet
+            .pushdown_filters = true;
+        session.register_table("mixed", table.table_provider().await?)?;
+
+        let plan = session
+            .sql("SELECT id FROM mixed WHERE id != 7 ORDER BY id")
+            .await?
+            .create_physical_plan()
+            .await?;
+        assert_eq!(parquet_predicate_count(&plan), 0);
+        let batches = collect(Arc::clone(&plan), session.task_ctx()).await?;
+        assert_batches_sorted_eq!(
+            [
+                "+----+", "| id |", "+----+", "| 1  |", "| 3  |", "| 5  |", "| 9  |", "| 10 |",
+                "| 11 |", "+----+",
+            ],
+            &batches
+        );
+        assert_eq!(metric_sum(&plan, "row_groups_pruned_statistics"), 0);
+        assert_eq!(metric_sum(&plan, "pushdown_rows_pruned"), 0);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_file_pruning_can_remove_dv_before_parquet_planning() -> TestResult {
+        let fixture = physical_dv_fixture_with_prunable_non_dv_file()?;
+        let table =
+            crate::open_table(url::Url::from_directory_path(fixture.path()).unwrap()).await?;
+        let session = Arc::new(create_session().into_inner());
+        session
+            .state_ref()
+            .write()
+            .config_mut()
+            .options_mut()
+            .execution
+            .parquet
+            .pushdown_filters = true;
+        session.register_table("pruned_dv", table.table_provider().await?)?;
+
+        let plan = session
+            .sql("SELECT id FROM pruned_dv WHERE id >= 9 ORDER BY id")
+            .await?
+            .create_physical_plan()
+            .await?;
+        assert_eq!(parquet_predicate_count(&plan), 1);
+        let batches = collect(Arc::clone(&plan), session.task_ctx()).await?;
+        assert_batches_sorted_eq!(
+            [
+                "+----+", "| id |", "+----+", "| 9  |", "| 10 |", "| 11 |", "+----+",
+            ],
+            &batches
+        );
+        assert_eq!(metric_sum(&plan, "row_groups_pruned_statistics"), 1);
         Ok(())
     }
 

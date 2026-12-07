@@ -881,8 +881,12 @@ mod tests {
         },
         error::DataFusionError,
         logical_expr::dml::InsertOp,
+        physical_expr::{DynamicFilterTracking, utils::split_conjunction},
         physical_optimizer::pruning::PruningPredicateBuilder,
-        physical_plan::{ExecutionPlanVisitor, collect_partitioned, visit_execution_plan},
+        physical_plan::{
+            ExecutionPlanVisitor, collect_partitioned, filter::FilterExec, metrics::MetricValue,
+            visit_execution_plan,
+        },
         prelude::{col, lit},
     };
     use datafusion_datasource::file::FileSource as _;
@@ -891,6 +895,7 @@ mod tests {
     use parquet::file::reader::FileReader as _;
     use parquet::file::serialized_reader::SerializedFileReader;
     use std::{
+        collections::HashSet,
         fs::File,
         sync::{Arc, Mutex},
     };
@@ -1030,14 +1035,20 @@ mod tests {
     #[derive(Default)]
     struct ParquetPredicateVisitor {
         predicate: Option<String>,
+        predicate_conjuncts: HashSet<String>,
+        dynamic_filter_conjuncts: usize,
         pruning_predicate: Option<String>,
         pushdown_filters: Option<bool>,
+        has_filter_exec: bool,
     }
 
     impl ExecutionPlanVisitor for ParquetPredicateVisitor {
         type Error = DataFusionError;
 
         fn pre_visit(&mut self, plan: &dyn ExecutionPlan) -> Result<bool, Self::Error> {
+            if plan.downcast_ref::<FilterExec>().is_some() {
+                self.has_filter_exec = true;
+            }
             let Some(datasource_exec) = plan.downcast_ref::<DataSourceExec>() else {
                 return Ok(true);
             };
@@ -1061,6 +1072,16 @@ mod tests {
                 return Ok(true);
             };
 
+            let conjuncts = split_conjunction(&predicate);
+            self.dynamic_filter_conjuncts += conjuncts
+                .iter()
+                .filter(|conjunct| {
+                    DynamicFilterTracking::classify(conjunct).contains_dynamic_filter()
+                })
+                .count();
+            self.predicate_conjuncts
+                .extend(conjuncts.into_iter().map(ToString::to_string));
+
             let pruning_predicate = PruningPredicateBuilder::new()
                 .with_file_schema(parquet_source.table_schema().table_schema().clone())
                 .try_build(predicate.clone())?;
@@ -1068,6 +1089,29 @@ mod tests {
             self.pruning_predicate = Some(pruning_predicate.predicate_expr().to_string());
             Ok(false)
         }
+    }
+
+    fn metric_sum(plan: &Arc<dyn ExecutionPlan>, name: &str) -> usize {
+        let own = plan
+            .metrics()
+            .map(|metrics| {
+                metrics
+                    .iter()
+                    .filter(|metric| metric.value().name() == name)
+                    .map(|metric| match metric.value() {
+                        MetricValue::PruningMetrics {
+                            pruning_metrics, ..
+                        } => pruning_metrics.pruned(),
+                        value => value.as_usize(),
+                    })
+                    .sum::<usize>()
+            })
+            .unwrap_or_default();
+        own + plan
+            .children()
+            .into_iter()
+            .map(|child| metric_sum(child, name))
+            .sum::<usize>()
     }
 
     async fn create_in_memory_id_table() -> crate::DeltaResult<crate::DeltaTable> {
@@ -1653,14 +1697,11 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_scan_honors_session_parquet_pushdown_without_duplicate_predicate() -> TestResult {
-        assert_eq!(
+    async fn test_scan_respects_session_and_config_parquet_pushdown_without_duplicate_predicate()
+    -> TestResult {
+        assert!(
             DeltaScanConfig::new().enable_parquet_pushdown,
-            datafusion::common::config::ConfigOptions::new()
-                .execution
-                .parquet
-                .pushdown_filters,
-            "a provider built without a session should follow DataFusion's default",
+            "the scan config should permit the active session to decide by default",
         );
 
         let table = create_in_memory_id_table_with_rows((0..10).collect()).await?;
@@ -1689,16 +1730,18 @@ mod tests {
             visit_execution_plan(plan.as_ref(), &mut visitor)?;
 
             assert_eq!(visitor.pushdown_filters, Some(pushdown_filters));
-            let predicate = visitor
-                .predicate
-                .expect("the filter should always be attached for parquet pruning");
             assert_eq!(
-                predicate.matches("id@0").count(),
-                2,
-                "each conjunct should occur once in the parquet predicate: {predicate}",
+                visitor.predicate_conjuncts,
+                HashSet::from(["id@0 >= 3".to_string(), "id@0 < 7".to_string()]),
+                "each conjunct should occur once in the parquet predicate",
+            );
+            assert!(
+                visitor.has_filter_exec,
+                "the inexact provider filter must remain above DeltaScanExec",
             );
 
-            let batches = datafusion::physical_plan::collect(plan, session.task_ctx()).await?;
+            let batches =
+                datafusion::physical_plan::collect(Arc::clone(&plan), session.task_ctx()).await?;
             let ids = batches
                 .iter()
                 .flat_map(|batch| {
@@ -1711,8 +1754,98 @@ mod tests {
                 })
                 .collect::<Vec<_>>();
             assert_eq!(ids, [3, 4, 5, 6]);
+            assert_eq!(
+                metric_sum(&plan, "pushdown_rows_pruned"),
+                if pushdown_filters { 6 } else { 0 },
+            );
+            let eval_time = metric_sum(&plan, "row_pushdown_eval_time");
+            if pushdown_filters {
+                assert!(eval_time > 0, "row pushdown should record evaluation time");
+            } else {
+                assert_eq!(eval_time, 0);
+            }
         }
 
+        let session = Arc::new(create_session().into_inner());
+        session
+            .state_ref()
+            .write()
+            .config_mut()
+            .options_mut()
+            .execution
+            .parquet
+            .pushdown_filters = true;
+        let provider = DeltaScan::new(
+            table.snapshot()?.snapshot().snapshot().clone(),
+            DeltaScanConfig::new().with_parquet_pushdown(false),
+        )?
+        .with_log_store(table.log_store());
+        session.register_table("config_veto", Arc::new(provider))?;
+        let plan = session
+            .sql("SELECT id FROM config_veto WHERE id >= 3 AND id < 7")
+            .await?
+            .create_physical_plan()
+            .await?;
+        let mut visitor = ParquetPredicateVisitor::default();
+        visit_execution_plan(plan.as_ref(), &mut visitor)?;
+        assert_eq!(visitor.pushdown_filters, Some(false));
+        assert_eq!(
+            visitor.predicate_conjuncts,
+            HashSet::from(["id@0 >= 3".to_string(), "id@0 < 7".to_string()]),
+        );
+        let batches =
+            datafusion::physical_plan::collect(Arc::clone(&plan), session.task_ctx()).await?;
+        assert_eq!(batches.iter().map(RecordBatch::num_rows).sum::<usize>(), 4);
+        assert_eq!(metric_sum(&plan, "pushdown_rows_pruned"), 0);
+        assert_eq!(metric_sum(&plan, "row_pushdown_eval_time"), 0);
+
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_topk_dynamic_filter_reaches_parquet_without_static_duplicate() -> TestResult {
+        let table = create_in_memory_id_table_with_rows((0..10).collect()).await?;
+        let session = Arc::new(create_session().into_inner());
+        session
+            .state_ref()
+            .write()
+            .config_mut()
+            .options_mut()
+            .execution
+            .parquet
+            .pushdown_filters = true;
+        let provider = table
+            .table_provider()
+            .with_session(Arc::new(session.state()))
+            .await?;
+        session.register_table("delta_table", provider)?;
+
+        let plan = session
+            .sql("SELECT id FROM delta_table WHERE id >= 3 ORDER BY id DESC LIMIT 2")
+            .await?
+            .create_physical_plan()
+            .await?;
+        let mut visitor = ParquetPredicateVisitor::default();
+        visit_execution_plan(plan.as_ref(), &mut visitor)?;
+
+        assert_eq!(visitor.dynamic_filter_conjuncts, 1);
+        assert_eq!(visitor.predicate_conjuncts.len(), 2);
+        assert!(visitor.predicate_conjuncts.contains("id@0 >= 3"));
+        assert!(visitor.has_filter_exec);
+
+        let batches = datafusion::physical_plan::collect(plan, session.task_ctx()).await?;
+        let ids = batches
+            .iter()
+            .flat_map(|batch| {
+                batch
+                    .column(0)
+                    .as_primitive::<Int64Type>()
+                    .values()
+                    .iter()
+                    .copied()
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(ids, [9, 8]);
         Ok(())
     }
 
@@ -1724,6 +1857,8 @@ mod tests {
     #[case::eq("p = 1", &[1])]
     #[case::in_list("p IN (0, 1)", &[0, 1])]
     #[case::is_null("p IS NULL", &[2])]
+    #[case::data_is_null("x IS NULL", &[3])]
+    #[case::data_not_coalesce("NOT coalesce(x > 0, false)", &[0, 3])]
     #[tokio::test]
     async fn test_partition_filters_follow_sql_semantics(
         #[case] filter: &str,
@@ -1759,6 +1894,14 @@ mod tests {
         )?
         .with_log_store(table.log_store());
         let session = Arc::new(create_session().into_inner());
+        session
+            .state_ref()
+            .write()
+            .config_mut()
+            .options_mut()
+            .execution
+            .parquet
+            .pushdown_filters = true;
         session.register_table("delta_table", Arc::new(provider))?;
 
         let batches = session
