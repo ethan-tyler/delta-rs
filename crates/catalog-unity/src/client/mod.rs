@@ -77,16 +77,28 @@ pub struct ClientOptions {
 }
 
 impl ClientOptions {
+    #[cfg(test)]
     pub(crate) fn client(&self) -> DataCatalogResult<ClientWithMiddleware> {
+        self.clients(HeaderMap::new(), None)
+            .map(|(_, middleware)| middleware)
+    }
+
+    pub(crate) fn clients(
+        &self,
+        additional_headers: HeaderMap,
+        user_agent: Option<HeaderValue>,
+    ) -> DataCatalogResult<(reqwest::Client, ClientWithMiddleware)> {
         let mut builder = ClientBuilder::new();
 
-        match &self.user_agent {
+        match self.user_agent.as_ref().or(user_agent.as_ref()) {
             Some(user_agent) => builder = builder.user_agent(user_agent),
             None => builder = builder.user_agent(DEFAULT_USER_AGENT),
         }
 
-        if let Some(headers) = &self.default_headers {
-            builder = builder.default_headers(headers.clone())
+        let mut default_headers = self.default_headers.clone().unwrap_or_default();
+        default_headers.extend(additional_headers);
+        if !default_headers.is_empty() {
+            builder = builder.default_headers(default_headers)
         }
 
         if let Some(proxy) = &self.proxy_url {
@@ -145,8 +157,9 @@ impl ClientOptions {
             .unwrap_or(ExponentialBackoff::builder().build_with_max_retries(3));
 
         let middleware = RetryTransientMiddleware::new_with_policy(retry_policy);
-        Ok(reqwest_middleware::ClientBuilder::new(inner_client)
+        let client = reqwest_middleware::ClientBuilder::new(inner_client.clone())
             .with(middleware)
-            .build())
+            .build();
+        Ok((inner_client, client))
     }
 }
