@@ -90,7 +90,7 @@ impl ClientOptions {
     ) -> DataCatalogResult<(reqwest::Client, ClientWithMiddleware)> {
         let mut builder = ClientBuilder::new();
 
-        match user_agent.as_ref().or(self.user_agent.as_ref()) {
+        match self.user_agent.as_ref().or(user_agent.as_ref()) {
             Some(user_agent) => builder = builder.user_agent(user_agent),
             None => builder = builder.user_agent(DEFAULT_USER_AGENT),
         }

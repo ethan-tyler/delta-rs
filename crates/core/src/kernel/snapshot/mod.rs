@@ -240,10 +240,7 @@ impl Snapshot {
             }
             builder.build(engine.as_ref())
         })
-        .instrument(debug_span!(
-            target: "deltalake_core::kernel::snapshot::timing",
-            "kernel.snapshot.replay"
-        ))
+        .instrument(debug_span!("kernel.snapshot.replay"))
         .await
         .map_err(|e| DeltaTableError::Generic(e.to_string()))?
         {

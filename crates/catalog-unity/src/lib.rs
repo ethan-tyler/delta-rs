@@ -19,7 +19,8 @@ use std::collections::HashMap;
 use std::fmt::Debug;
 use std::future::Future;
 use std::str::FromStr;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, OnceLock};
+use std::time::Instant;
 use tracing::{Instrument, debug_span, instrument};
 use typed_builder::TypedBuilder;
 
@@ -40,14 +41,14 @@ use deltalake_core::{
     ObjectStoreError, Path, ensure_table_uri,
 };
 
-use crate::catalog_managed::{CatalogManagedLogStore, UnityCommitCoordinator};
+use crate::catalog_managed::{
+    CatalogManagedLogStore, INITIAL_RESPONSE_TTL, UnityCommitCoordinator,
+};
 use crate::client::retry::*;
 use deltalake_core::logstore::{
     ObjectStoreFactory, ObjectStoreRef, config::str_is_truthy, object_store_factories,
 };
-use unity_catalog_delta_client_api::{
-    LoadTableResponse, Operation, StorageCredential, TableIdentifier,
-};
+use unity_catalog_delta_client_api::{LoadTableResponse, Operation, StorageCredential};
 use unity_catalog_delta_rest_client::{
     ClientConfig, Error, UCDeltaTableClient, UCUpdateTableRestClient,
 };
@@ -725,11 +726,10 @@ impl UnityCatalogBuilder {
         let user_agent = if let (Some(config), CredentialProvider::BearerToken(token)) =
             (delta_config.as_ref(), &credential)
         {
-            shared_headers.insert(
-                AUTHORIZATION,
-                HeaderValue::from_str(&format!("Bearer {token}"))
-                    .map_err(UnityCatalogError::from)?,
-            );
+            let mut authorization = HeaderValue::from_str(&format!("Bearer {token}"))
+                .map_err(UnityCatalogError::from)?;
+            authorization.set_sensitive(true);
+            shared_headers.insert(AUTHORIZATION, authorization);
             Some(HeaderValue::from_str(config.user_agent()).map_err(UnityCatalogError::from)?)
         } else {
             None
@@ -1166,8 +1166,45 @@ impl UnityCatalog {
     }
 }
 
-#[derive(Clone, Default, Debug)]
-pub struct UnityCatalogFactory {}
+#[derive(Clone, Debug, Eq, Hash, PartialEq)]
+struct HandoffKey {
+    construction_id: usize,
+    catalog: String,
+    schema: String,
+    table: String,
+    table_uuid: String,
+}
+
+impl HandoffKey {
+    fn new(construction_id: usize, managed: &ManagedTable) -> Self {
+        Self {
+            construction_id,
+            catalog: managed.catalog.clone(),
+            schema: managed.schema.clone(),
+            table: managed.table.clone(),
+            table_uuid: managed.loaded.metadata.table_uuid.clone(),
+        }
+    }
+
+    fn matches(&self, construction_id: usize, catalog: &str, schema: &str, table: &str) -> bool {
+        self.construction_id == construction_id
+            && self.catalog == catalog
+            && self.schema == schema
+            && self.table == table
+    }
+}
+
+#[derive(Clone, Default)]
+pub struct UnityCatalogFactory {
+    handoffs: Arc<Mutex<HashMap<HandoffKey, ManagedTable>>>,
+}
+
+impl Debug for UnityCatalogFactory {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("UnityCatalogFactory")
+            .finish_non_exhaustive()
+    }
+}
 
 impl UnityCatalogFactory {
     pub fn new_delta_client(config: &StorageConfig) -> DeltaResult<UnityCatalog> {
@@ -1175,6 +1212,42 @@ impl UnityCatalogFactory {
             .try_with_options(config.raw.iter().map(|(k, v)| (k.as_str(), v.as_str())))
             .and_then(UnityCatalogBuilder::build)
             .map_err(UnityCatalogError::from)?)
+    }
+
+    fn construction_id(store: &ObjectStoreRef) -> usize {
+        Arc::as_ptr(store) as *const () as usize
+    }
+
+    fn retain_fresh_handoffs(handoffs: &mut HashMap<HandoffKey, ManagedTable>) {
+        let now = Instant::now();
+        handoffs.retain(|_, managed| {
+            now.saturating_duration_since(managed.loaded_at) <= INITIAL_RESPONSE_TTL
+        });
+    }
+
+    fn insert_handoff(&self, store: &ObjectStoreRef, managed: ManagedTable) {
+        let key = HandoffKey::new(Self::construction_id(store), &managed);
+        let mut handoffs = self
+            .handoffs
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        Self::retain_fresh_handoffs(&mut handoffs);
+        handoffs.insert(key, managed);
+    }
+
+    fn take_handoff(&self, store: &ObjectStoreRef, location: &Url) -> Option<ManagedTable> {
+        let (catalog, schema, table) = parse_uc_identity(location)?;
+        let construction_id = Self::construction_id(store);
+        let mut handoffs = self
+            .handoffs
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        Self::retain_fresh_handoffs(&mut handoffs);
+        let key = handoffs
+            .keys()
+            .find(|key| key.matches(construction_id, &catalog, &schema, &table))
+            .cloned()?;
+        handoffs.remove(&key)
     }
 }
 
@@ -1188,7 +1261,6 @@ impl ObjectStoreFactory for UnityCatalogFactory {
             && is_table_managed(&managed)
             && let Some(client) = managed.uc.delta_rest_client()
         {
-            let managed = Arc::new(managed);
             let credentials = |operation| {
                 client.get_table_credentials(
                     &managed.catalog,
@@ -1225,10 +1297,7 @@ impl ObjectStoreFactory for UnityCatalogFactory {
                 storage_credentials_to_options(&creds.storage_credentials),
                 config,
             )?;
-            // `logstore_for` passes this same per-open config to `with_options` immediately after
-            // object-store construction. The log-store consumes the response, so no state can
-            // leak into a later open.
-            config.set_factory_state(Arc::clone(&managed));
+            self.insert_handoff(&store, managed);
             store
         } else {
             let (location, temp_creds) = UnityCatalogBuilder::execute_uc_future(
@@ -1272,7 +1341,14 @@ fn build_object_store(
     if is_local {
         store = Arc::new(SortedListingStore::new(store));
     }
-    Ok(Arc::new(request_tracing::RequestTracingStore::new(store)))
+    if tracing::enabled!(
+        target: "deltalake_catalog_unity::request_tracing",
+        tracing::Level::DEBUG
+    ) {
+        Ok(Arc::new(request_tracing::RequestTracingStore::new(store)))
+    } else {
+        Ok(store)
+    }
 }
 
 impl LogStoreFactory for UnityCatalogFactory {
@@ -1283,29 +1359,34 @@ impl LogStoreFactory for UnityCatalogFactory {
         location: &Url,
         options: &StorageConfig,
     ) -> DeltaResult<Arc<dyn LogStore>> {
-        let managed = match options.take_factory_state::<Arc<ManagedTable>>() {
+        let managed = match self.take_handoff(&root_store, location) {
             Some(managed) => Some(managed),
-            None => resolve_managed_table(options, location)?.map(Arc::new),
+            None => resolve_managed_table(options, location)?,
         };
         if let Some(managed) = managed
             && is_table_managed(&managed)
             && let Some(rc) = managed.uc.delta_rest_client()
             && let Some(uc) = managed.uc.delta_update_client()
         {
-            let coordinator = Arc::new(UnityCommitCoordinator::new(
-                rc,
-                uc,
-                TableIdentifier::new(&managed.catalog, &managed.schema, &managed.table),
-                &managed.loaded.metadata.table_uuid,
-                prefixed_store.clone(),
-                Some(managed.loaded.clone()),
-            ));
-            return Ok(Arc::new(CatalogManagedLogStore::new(
+            let coordinator = Arc::new(
+                UnityCommitCoordinator::new(
+                    rc,
+                    uc,
+                    &managed.catalog,
+                    &managed.schema,
+                    &managed.table,
+                    &managed.loaded.metadata.table_uuid,
+                    prefixed_store.clone(),
+                )
+                .with_initial_response_at(managed.loaded.clone(), managed.loaded_at),
+            );
+            let log_store = CatalogManagedLogStore::new(
                 prefixed_store,
                 root_store,
                 deltalake_core::logstore::LogStoreConfig::new(location, options.clone()),
                 coordinator,
-            )));
+            );
+            return Ok(Arc::new(log_store));
         }
 
         Ok(default_logstore(
@@ -1364,6 +1445,7 @@ struct ManagedTable {
     schema: String,
     table: String,
     loaded: LoadTableResponse,
+    loaded_at: Instant,
 }
 
 fn resolve_managed_table(
@@ -1384,12 +1466,14 @@ fn resolve_managed_table(
                 .instrument(debug_span!("unity_catalog.load_table", source = "resolve")),
         )
     {
+        let loaded_at = Instant::now();
         return Ok(Some(ManagedTable {
             uc,
             catalog,
             schema,
             table,
             loaded,
+            loaded_at,
         }));
     }
     Ok(None)
@@ -1412,7 +1496,8 @@ fn parse_uc_identity(location: &Url) -> Option<(String, String, String)> {
 
 /// Register an [ObjectStoreFactory] for common UnityCatalogFactory [Url] schemes
 pub fn register_handlers(_additional_prefixes: Option<Url>) {
-    let factory = Arc::new(UnityCatalogFactory::default());
+    static FACTORY: OnceLock<Arc<UnityCatalogFactory>> = OnceLock::new();
+    let factory = Arc::clone(FACTORY.get_or_init(|| Arc::new(UnityCatalogFactory::default())));
     let url = Url::parse("uc://").unwrap();
     object_store_factories().insert(url.clone(), factory.clone());
     logstore_factories().insert(url.clone(), factory.clone());
@@ -1464,17 +1549,21 @@ impl std::fmt::Debug for UnityCatalog {
 mod tests {
     use crate::client::token::TemporaryToken;
     use crate::credential::TokenCredential;
-    use crate::{UnityCatalogBuilder, register_handlers};
-    use deltalake_core::open_table_with_storage_options;
+    use crate::{UnityCatalogBuilder, UnityCatalogFactory, register_handlers};
+    use bytes::Bytes;
+    use deltalake_core::logstore::{
+        CommitOrBytes, LogStoreFactory, ObjectStoreFactory, StorageConfig,
+    };
+    use deltalake_core::{DeltaTableBuilder, open_table_with_storage_options};
     use deltalake_test::utils::TestTables;
     use httpmock::prelude::*;
     use reqwest_middleware::ClientWithMiddleware;
     use serde_json::json;
     use std::collections::HashMap;
     use std::ffi::OsString;
+    use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::{Arc, Mutex, OnceLock};
-    use std::time::{Duration, Instant};
-    use tracing_subscriber::fmt::format::FmtSpan;
+    use std::time::Duration;
 
     // Tests that read or modify UNITY_CREDENTIAL_OPERATION must hold this lock:
     // test_env_with_storage_options_override,
@@ -1569,31 +1658,116 @@ mod tests {
         })
     }
 
-    async fn mock_managed_table<'a>(server: &'a MockServer, location: &str) -> httpmock::Mock<'a> {
+    fn managed_table_response(
+        location: &str,
+        table_uuid: &str,
+        commits: Vec<serde_json::Value>,
+        latest: i64,
+    ) -> serde_json::Value {
+        json!({
+            "metadata": {
+                "etag": "etag",
+                "table-type": "MANAGED",
+                "table-uuid": table_uuid,
+                "location": location,
+                "created-time": 0,
+                "updated-time": 0,
+                "columns": {"type": "struct", "fields": []},
+                "partition-columns": [],
+                "properties": {"delta.feature.catalogManaged": "supported"},
+                "last-commit-version": 0,
+                "last-commit-timestamp-ms": 0
+            },
+            "commits": commits,
+            "latest-table-version": latest
+        })
+    }
+
+    async fn mock_managed_table_for<'a>(
+        server: &'a MockServer,
+        identity: (&str, &str, &str),
+        table_uuid: &str,
+        location: &str,
+        commits: Vec<serde_json::Value>,
+        latest: i64,
+    ) -> httpmock::Mock<'a> {
+        let (catalog, schema, table) = identity;
+        let path = format!(
+            "/api/2.1/unity-catalog/delta/v1/catalogs/{catalog}/schemas/{schema}/tables/{table}"
+        );
+        let response = managed_table_response(location, table_uuid, commits, latest);
         server
-            .mock_async(|when, then| {
+            .mock_async(move |when, then| {
+                when.method(GET).path(path);
+                then.status(200).json_body(response);
+            })
+            .await
+    }
+
+    async fn mock_managed_table<'a>(
+        server: &'a MockServer,
+        location: &str,
+        commits: Vec<serde_json::Value>,
+        latest: i64,
+    ) -> httpmock::Mock<'a> {
+        mock_managed_table_for(
+            server,
+            ("catalog", "schema", "table"),
+            "table-id",
+            location,
+            commits,
+            latest,
+        )
+        .await
+    }
+
+    async fn mock_managed_table_sequence<'a>(
+        server: &'a MockServer,
+        responses: Vec<serde_json::Value>,
+    ) -> httpmock::Mock<'a> {
+        assert!(!responses.is_empty());
+        let call = Arc::new(AtomicUsize::new(0));
+        server
+            .mock_async(move |when, then| {
                 when.method(GET).path(
                     "/api/2.1/unity-catalog/delta/v1/catalogs/catalog/schemas/schema/tables/table",
                 );
-                then.status(200).json_body(json!({
-                    "metadata": {
-                        "etag": "etag",
-                        "table-type": "MANAGED",
-                        "table-uuid": "table-id",
-                        "location": location,
-                        "created-time": 0,
-                        "updated-time": 0,
-                        "columns": {"type": "struct", "fields": []},
-                        "partition-columns": [],
-                        "properties": {"delta.feature.catalogManaged": "supported"},
-                        "last-commit-version": 0,
-                        "last-commit-timestamp-ms": 0
-                    },
-                    "commits": [],
-                    "latest-table-version": 0
-                }));
+                then.respond_with(move |_| {
+                    let index = call.fetch_add(1, Ordering::SeqCst).min(responses.len() - 1);
+                    httpmock::HttpMockResponse::builder()
+                        .status(200)
+                        .header("content-type", "application/json")
+                        .body(responses[index].to_string())
+                        .build()
+                });
             })
             .await
+    }
+
+    fn staged_commit(
+        table_dir: &tempfile::TempDir,
+        version: i64,
+        uuid: &str,
+        timestamp: i64,
+    ) -> serde_json::Value {
+        let file_name = format!("{version:020}.{uuid}.json");
+        let body = json!({
+            "commitInfo": {
+                "timestamp": timestamp,
+                "inCommitTimestamp": timestamp
+            }
+        })
+        .to_string();
+        let staged_dir = table_dir.path().join("_delta_log/_staged_commits");
+        std::fs::create_dir_all(&staged_dir).unwrap();
+        std::fs::write(staged_dir.join(&file_name), &body).unwrap();
+        json!({
+            "version": version,
+            "timestamp": timestamp,
+            "file-name": file_name,
+            "file-size": body.len(),
+            "file-modification-timestamp": timestamp
+        })
     }
 
     fn managed_credentials(location: &str, operation: &str) -> serde_json::Value {
@@ -1605,6 +1779,25 @@ mod tests {
                 "config": {}
             }]
         })
+    }
+
+    async fn mock_managed_credentials_for<'a>(
+        server: &'a MockServer,
+        catalog: &str,
+        schema: &str,
+        table: &str,
+        location: &str,
+    ) -> httpmock::Mock<'a> {
+        let path = format!(
+            "/api/2.1/unity-catalog/delta/v1/catalogs/{catalog}/schemas/{schema}/tables/{table}/credentials"
+        );
+        let response = managed_credentials(location, "READ");
+        server
+            .mock_async(move |when, then| {
+                when.method(GET).path(path).query_param("operation", "READ");
+                then.status(200).json_body(response);
+            })
+            .await
     }
 
     fn catalog_managed_test_table() -> tempfile::TempDir {
@@ -1889,6 +2082,78 @@ mod tests {
         }
     }
 
+    #[tokio::test]
+    async fn test_custom_user_agent_is_used_by_delta_rest_client() {
+        let server = MockServer::start_async().await;
+        let response = managed_table_response("file:///tmp/table", "table-id", vec![], 0);
+        let table_mock = server
+            .mock_async(move |when, then| {
+                when.method(GET)
+                    .path(
+                        "/api/2.1/unity-catalog/delta/v1/catalogs/catalog/schemas/schema/tables/table",
+                    )
+                    .header("user-agent", "custom-unity-client/1.0");
+                then.status(200).json_body(response);
+            })
+            .await;
+        let client_options = crate::client::ClientOptions::builder()
+            .user_agent(reqwest::header::HeaderValue::from_static(
+                "custom-unity-client/1.0",
+            ))
+            .build();
+        let catalog = UnityCatalogBuilder::builder()
+            .workspace_url(server.base_url())
+            .bearer_token("token")
+            .allow_http_url(true)
+            .client_options(client_options)
+            .build()
+            .build()
+            .unwrap();
+
+        catalog
+            .delta_rest_client()
+            .unwrap()
+            .load_table("catalog", "schema", "table")
+            .await
+            .unwrap();
+        table_mock.assert_calls_async(1).await;
+    }
+
+    #[tokio::test]
+    async fn test_request_timeout_is_used_by_delta_rest_client() {
+        let server = MockServer::start_async().await;
+        let response = managed_table_response("file:///tmp/table", "table-id", vec![], 0);
+        let table_mock = server
+            .mock_async(move |when, then| {
+                when.method(GET).path(
+                    "/api/2.1/unity-catalog/delta/v1/catalogs/catalog/schemas/schema/tables/table",
+                );
+                then.status(200)
+                    .delay(Duration::from_millis(200))
+                    .json_body(response);
+            })
+            .await;
+        let client_options = crate::client::ClientOptions::builder()
+            .timeout(Duration::from_millis(20))
+            .build();
+        let catalog = UnityCatalogBuilder::builder()
+            .workspace_url(server.base_url())
+            .bearer_token("token")
+            .allow_http_url(true)
+            .client_options(client_options)
+            .build()
+            .build()
+            .unwrap();
+
+        catalog
+            .delta_rest_client()
+            .unwrap()
+            .load_table("catalog", "schema", "table")
+            .await
+            .unwrap_err();
+        table_mock.assert_calls_async(4).await;
+    }
+
     #[tokio::test(flavor = "multi_thread")]
     async fn test_uc_open_with_read_credentials_requests_only_read() {
         register_handlers(None);
@@ -2009,7 +2274,7 @@ mod tests {
         let location = reqwest::Url::from_directory_path(table_dir.path())
             .unwrap()
             .to_string();
-        let table_mock = mock_managed_table(&server, &location).await;
+        let table_mock = mock_managed_table(&server, &location, vec![], 0).await;
         let read_mock = server
             .mock_async(|when, then| {
                 when.method(GET)
@@ -2053,7 +2318,7 @@ mod tests {
         let location = reqwest::Url::from_directory_path(table_dir.path())
             .unwrap()
             .to_string();
-        let table_mock = mock_managed_table(&server, &location).await;
+        let table_mock = mock_managed_table(&server, &location, vec![], 0).await;
         let read_write_mock = server
             .mock_async(|when, then| {
                 when.method(GET)
@@ -2097,7 +2362,7 @@ mod tests {
         let location = reqwest::Url::from_directory_path(table_dir.path())
             .unwrap()
             .to_string();
-        let table_mock = mock_managed_table(&server, &location).await;
+        let table_mock = mock_managed_table(&server, &location, vec![], 0).await;
         let operations = Arc::new(Mutex::new(Vec::new()));
         let recorded_operations = Arc::clone(&operations);
         let credential_location = location.clone();
@@ -2142,60 +2407,25 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread")]
-    async fn test_catalog_managed_update_requeries_after_initial_snapshot() {
+    async fn test_catalog_managed_update_makes_new_ratified_commit_visible() {
         register_handlers(None);
         let server = MockServer::start_async().await;
         let table_dir = catalog_managed_test_table();
-        let staged_name = "00000000000000000001.11111111-1111-4111-8111-111111111111.json";
-        let staged_body = r#"{"commitInfo":{"timestamp":2,"inCommitTimestamp":2}}"#;
-        let staged_dir = table_dir.path().join("_delta_log/_staged_commits");
-        std::fs::create_dir_all(&staged_dir).unwrap();
-        std::fs::write(staged_dir.join(staged_name), staged_body).unwrap();
+        let commit1 = staged_commit(&table_dir, 1, "11111111-1111-4111-8111-111111111111", 2);
+        let commit2 = staged_commit(&table_dir, 2, "22222222-2222-4222-8222-222222222222", 3);
         let location = reqwest::Url::from_directory_path(table_dir.path())
             .unwrap()
             .to_string();
-        let table_location = location.clone();
-        let table_mock = server
-            .mock_async(move |when, then| {
-                when.method(GET).path(
-                    "/api/2.1/unity-catalog/delta/v1/catalogs/catalog/schemas/schema/tables/table",
-                );
-                then.status(200).json_body(json!({
-                    "metadata": {
-                        "etag": "etag",
-                        "table-type": "MANAGED",
-                        "table-uuid": "table-id",
-                        "location": table_location,
-                        "created-time": 0,
-                        "updated-time": 0,
-                        "columns": {"type": "struct", "fields": []},
-                        "partition-columns": [],
-                        "properties": {"delta.feature.catalogManaged": "supported"},
-                        "last-commit-version": 0,
-                        "last-commit-timestamp-ms": 0
-                    },
-                    "commits": [{
-                        "version": 1,
-                        "timestamp": 2,
-                        "file-name": staged_name,
-                        "file-size": staged_body.len(),
-                        "file-modification-timestamp": 2
-                    }],
-                    "latest-table-version": 1
-                }));
-            })
-            .await;
-        let credentials_mock = server
-            .mock_async(|when, then| {
-                when.method(GET)
-                    .path(
-                        "/api/2.1/unity-catalog/delta/v1/catalogs/catalog/schemas/schema/tables/table/credentials",
-                    )
-                    .query_param("operation", "READ");
-                then.status(200)
-                    .json_body(managed_credentials(&location, "READ"));
-            })
-            .await;
+        let table_mock = mock_managed_table_sequence(
+            &server,
+            vec![
+                managed_table_response(&location, "table-id", vec![commit1.clone()], 1),
+                managed_table_response(&location, "table-id", vec![commit1, commit2], 2),
+            ],
+        )
+        .await;
+        let credentials_mock =
+            mock_managed_credentials_for(&server, "catalog", "schema", "table", &location).await;
 
         let mut table = open_table_with_storage_options(
             reqwest::Url::parse("uc://catalog.schema.table").unwrap(),
@@ -2209,191 +2439,333 @@ mod tests {
         credentials_mock.assert_calls_async(1).await;
 
         table.update_state().await.unwrap();
-        assert_eq!(table.version(), Some(1));
+        assert_eq!(table.version(), Some(2));
         table_mock.assert_calls_async(2).await;
         credentials_mock.assert_calls_async(1).await;
     }
 
     #[tokio::test(flavor = "multi_thread")]
-    #[ignore = "manual mock-server phase measurement"]
-    async fn measure_catalog_managed_open_phases() {
-        let _ = tracing_subscriber::fmt()
-            .with_env_filter(
-                "deltalake_catalog_unity=debug,deltalake_core::kernel::snapshot::timing=debug",
-            )
-            .with_span_events(FmtSpan::CLOSE)
-            .with_test_writer()
-            .try_init();
-
+    async fn test_catalog_managed_latest_version_on_fresh_store_queries_catalog() {
         register_handlers(None);
         let server = MockServer::start_async().await;
         let table_dir = catalog_managed_test_table();
-        let staged_name = "00000000000000000001.11111111-1111-4111-8111-111111111111.json";
-        let staged_body = r#"{"commitInfo":{"timestamp":2,"inCommitTimestamp":2}}"#;
-        let staged_dir = table_dir.path().join("_delta_log/_staged_commits");
-        std::fs::create_dir_all(&staged_dir).unwrap();
-        std::fs::write(staged_dir.join(staged_name), staged_body).unwrap();
+        let commit = staged_commit(&table_dir, 1, "11111111-1111-4111-8111-111111111111", 2);
         let location = reqwest::Url::from_directory_path(table_dir.path())
             .unwrap()
             .to_string();
-        let table_mock = server
-            .mock_async(|when, then| {
-                when.method(GET).path(
-                    "/api/2.1/unity-catalog/delta/v1/catalogs/catalog/schemas/schema/tables/table",
-                );
-                then.status(200)
-                    .delay(Duration::from_millis(40))
-                    .json_body(json!({
-                        "metadata": {
-                            "etag": "etag",
-                            "table-type": "MANAGED",
-                            "table-uuid": "table-id",
-                            "location": location,
-                            "created-time": 0,
-                            "updated-time": 0,
-                            "columns": {"type": "struct", "fields": []},
-                            "partition-columns": [],
-                            "properties": {"delta.feature.catalogManaged": "supported"},
-                            "last-commit-version": 0,
-                            "last-commit-timestamp-ms": 0
-                        },
-                        "commits": [{
-                            "version": 1,
-                            "timestamp": 2,
-                            "file-name": staged_name,
-                            "file-size": staged_body.len(),
-                            "file-modification-timestamp": 2
-                        }],
-                        "latest-table-version": 1
-                    }));
-            })
-            .await;
-        let credentials_mock = server
-            .mock_async(|when, then| {
-                when.method(GET)
-                    .path(
-                        "/api/2.1/unity-catalog/delta/v1/catalogs/catalog/schemas/schema/tables/table/credentials",
-                    )
-                    .query_param("operation", "READ");
-                then.status(200)
-                    .delay(Duration::from_millis(30))
-                    .json_body(managed_credentials(&location, "READ"));
-            })
-            .await;
+        let table_mock = mock_managed_table_sequence(
+            &server,
+            vec![
+                managed_table_response(&location, "table-id", vec![], 0),
+                managed_table_response(&location, "table-id", vec![commit], 1),
+            ],
+        )
+        .await;
+        let credentials_mock =
+            mock_managed_credentials_for(&server, "catalog", "schema", "table", &location).await;
+        let table =
+            DeltaTableBuilder::from_url(reqwest::Url::parse("uc://catalog.schema.table").unwrap())
+                .unwrap()
+                .with_storage_options(mock_storage_options(&server, Some("read")))
+                .build()
+                .unwrap();
 
-        for sample in 1..=3 {
-            let started = Instant::now();
-            open_table_with_storage_options(
-                reqwest::Url::parse("uc://catalog.schema.table").unwrap(),
-                mock_storage_options(&server, Some("read")),
-            )
-            .await
-            .unwrap();
-            eprintln!(
-                "catalog-managed mock open sample {sample}: {:?}",
-                started.elapsed()
-            );
-        }
-
-        table_mock.assert_calls_async(3).await;
-        credentials_mock.assert_calls_async(3).await;
+        assert_eq!(table.version(), None);
+        assert_eq!(table.get_latest_version().await.unwrap(), 1);
+        table_mock.assert_calls_async(2).await;
+        credentials_mock.assert_calls_async(1).await;
     }
 
     #[tokio::test(flavor = "multi_thread")]
-    #[ignore = "manual mock-server checkpoint phase measurement"]
-    async fn measure_catalog_managed_checkpoint_phases() {
+    async fn test_catalog_managed_publish_and_failed_commit_query_fresh_catalog() {
         register_handlers(None);
         let server = MockServer::start_async().await;
         let table_dir = catalog_managed_test_table();
         let location = reqwest::Url::from_directory_path(table_dir.path())
             .unwrap()
             .to_string();
-        let table_mock = server
+        let table_mock = mock_managed_table(&server, &location, vec![], 0).await;
+        let credentials_mock =
+            mock_managed_credentials_for(&server, "catalog", "schema", "table", &location).await;
+        let update_mock = server
             .mock_async(|when, then| {
-                when.method(GET).path(
+                when.method(POST).path(
                     "/api/2.1/unity-catalog/delta/v1/catalogs/catalog/schemas/schema/tables/table",
                 );
-                then.status(200)
-                    .delay(Duration::from_millis(40))
-                    .json_body(json!({
-                        "metadata": {
-                            "etag": "etag",
-                            "table-type": "MANAGED",
-                            "table-uuid": "table-id",
-                            "location": location,
-                            "created-time": 0,
-                            "updated-time": 0,
-                            "columns": {"type": "struct", "fields": []},
-                            "partition-columns": [],
-                            "properties": {"delta.feature.catalogManaged": "supported"},
-                            "last-commit-version": 0,
-                            "last-commit-timestamp-ms": 0
-                        },
-                        "commits": [],
-                        "latest-table-version": 0
-                    }));
+                then.status(409).body("version conflict");
             })
             .await;
-        let credentials_mock = server
-            .mock_async(|when, then| {
-                when.method(GET)
-                    .path(
-                        "/api/2.1/unity-catalog/delta/v1/catalogs/catalog/schemas/schema/tables/table/credentials",
-                    )
-                    .query_param("operation", "READ");
-                then.status(200)
-                    .delay(Duration::from_millis(30))
-                    .json_body(managed_credentials(&location, "READ"));
-            })
-            .await;
+        let table =
+            DeltaTableBuilder::from_url(reqwest::Url::parse("uc://catalog.schema.table").unwrap())
+                .unwrap()
+                .with_storage_options(mock_storage_options(&server, Some("read")))
+                .build()
+                .unwrap();
 
-        let table_url = reqwest::Url::parse("uc://catalog.schema.table").unwrap();
-        let table = open_table_with_storage_options(
-            table_url.clone(),
+        table.log_store().publish_logs(0).await.unwrap();
+        table_mock.assert_calls_async(2).await;
+        let result = table
+            .log_store()
+            .committer()
+            .commit(
+                1,
+                CommitOrBytes::LogBytes(Bytes::from_static(
+                    br#"{"commitInfo":{"txnId":"test-transaction"}}"#,
+                )),
+            )
+            .await;
+        assert!(result.is_err());
+        table_mock.assert_calls_async(3).await;
+        credentials_mock.assert_calls_async(1).await;
+        update_mock.assert_calls_async(1).await;
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn test_catalog_managed_handoff_isolated_across_cloned_configs() {
+        let server = MockServer::start_async().await;
+        let table_a_dir = catalog_managed_test_table();
+        let table_b_dir = catalog_managed_test_table();
+        let commit_a = staged_commit(&table_a_dir, 1, "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa", 2);
+        let commit_b1 = staged_commit(&table_b_dir, 1, "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb", 2);
+        let commit_b2 = staged_commit(&table_b_dir, 2, "cccccccc-cccc-4ccc-8ccc-cccccccccccc", 3);
+        let location_a = reqwest::Url::from_directory_path(table_a_dir.path())
+            .unwrap()
+            .to_string();
+        let location_b = reqwest::Url::from_directory_path(table_b_dir.path())
+            .unwrap()
+            .to_string();
+        let table_a_mock = mock_managed_table_for(
+            &server,
+            ("catalog", "schema", "tablea"),
+            "table-a-id",
+            &location_a,
+            vec![commit_a],
+            1,
+        )
+        .await;
+        let table_b_mock = mock_managed_table_for(
+            &server,
+            ("catalog", "schema", "tableb"),
+            "table-b-id",
+            &location_b,
+            vec![commit_b1, commit_b2],
+            2,
+        )
+        .await;
+        let credentials_a =
+            mock_managed_credentials_for(&server, "catalog", "schema", "tablea", &location_a).await;
+        let credentials_b =
+            mock_managed_credentials_for(&server, "catalog", "schema", "tableb", &location_b).await;
+        let options =
+            StorageConfig::parse_options(mock_storage_options(&server, Some("read"))).unwrap();
+        let options_b = options.clone();
+        let factory = UnityCatalogFactory::default();
+        let url_a = reqwest::Url::parse("uc://catalog.schema.tablea").unwrap();
+        let url_b = reqwest::Url::parse("uc://catalog.schema.tableb").unwrap();
+        let (root_a, _) = factory.parse_url_opts(&url_a, &options).unwrap();
+        let (root_b, _) = factory.parse_url_opts(&url_b, &options_b).unwrap();
+
+        let log_b = factory
+            .with_options(root_b.clone(), root_b, &url_b, &options_b)
+            .unwrap();
+        let log_a = factory
+            .with_options(root_a.clone(), root_a, &url_a, &options)
+            .unwrap();
+        assert_eq!(
+            log_a.catalog_log_tail().await.unwrap().unwrap().max_version,
+            1
+        );
+        assert_eq!(
+            log_b.catalog_log_tail().await.unwrap().unwrap().max_version,
+            2
+        );
+        table_a_mock.assert_calls_async(1).await;
+        table_b_mock.assert_calls_async(1).await;
+        credentials_a.assert_calls_async(1).await;
+        credentials_b.assert_calls_async(1).await;
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn test_catalog_managed_concurrent_opens_with_shared_options() {
+        register_handlers(None);
+        let server = MockServer::start_async().await;
+        let table_a_dir = catalog_managed_test_table();
+        let table_b_dir = catalog_managed_test_table();
+        let location_a = reqwest::Url::from_directory_path(table_a_dir.path())
+            .unwrap()
+            .to_string();
+        let location_b = reqwest::Url::from_directory_path(table_b_dir.path())
+            .unwrap()
+            .to_string();
+        let table_a_mock = mock_managed_table_for(
+            &server,
+            ("catalog", "schema", "tablea"),
+            "table-a-id",
+            &location_a,
+            vec![],
+            0,
+        )
+        .await;
+        let table_b_mock = mock_managed_table_for(
+            &server,
+            ("catalog", "schema", "tableb"),
+            "table-b-id",
+            &location_b,
+            vec![],
+            0,
+        )
+        .await;
+        let credentials_a =
+            mock_managed_credentials_for(&server, "catalog", "schema", "tablea", &location_a).await;
+        let credentials_b =
+            mock_managed_credentials_for(&server, "catalog", "schema", "tableb", &location_b).await;
+        let options = mock_storage_options(&server, Some("read"));
+        let (table_a, table_b) = tokio::join!(
+            open_table_with_storage_options(
+                reqwest::Url::parse("uc://catalog.schema.tablea").unwrap(),
+                options.clone(),
+            ),
+            open_table_with_storage_options(
+                reqwest::Url::parse("uc://catalog.schema.tableb").unwrap(),
+                options,
+            )
+        );
+
+        assert_eq!(table_a.unwrap().version(), Some(0));
+        assert_eq!(table_b.unwrap().version(), Some(0));
+        table_a_mock.assert_calls_async(1).await;
+        table_b_mock.assert_calls_async(1).await;
+        credentials_a.assert_calls_async(1).await;
+        credentials_b.assert_calls_async(1).await;
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn test_catalog_managed_version_and_timestamp_time_travel() {
+        register_handlers(None);
+        let server = MockServer::start_async().await;
+        let table_dir = catalog_managed_test_table();
+        let commit1 = staged_commit(&table_dir, 1, "11111111-1111-4111-8111-111111111111", 2);
+        let commit2 = staged_commit(&table_dir, 2, "22222222-2222-4222-8222-222222222222", 3);
+        let location = reqwest::Url::from_directory_path(table_dir.path())
+            .unwrap()
+            .to_string();
+        let table_mock = mock_managed_table(&server, &location, vec![commit1, commit2], 2).await;
+        let credentials_mock =
+            mock_managed_credentials_for(&server, "catalog", "schema", "table", &location).await;
+        let options = mock_storage_options(&server, Some("read"));
+
+        let by_version =
+            DeltaTableBuilder::from_url(reqwest::Url::parse("uc://catalog.schema.table").unwrap())
+                .unwrap()
+                .with_storage_options(options.clone())
+                .with_version(1)
+                .load()
+                .await
+                .unwrap();
+        let by_timestamp =
+            DeltaTableBuilder::from_url(reqwest::Url::parse("uc://catalog.schema.table").unwrap())
+                .unwrap()
+                .with_storage_options(options)
+                .with_datestring("1970-01-01T00:00:00.002Z")
+                .unwrap()
+                .load()
+                .await
+                .unwrap();
+
+        assert_eq!(by_version.version(), Some(1));
+        assert_eq!(by_timestamp.version(), Some(1));
+        table_mock.assert_calls_async(3).await;
+        credentials_mock.assert_calls_async(2).await;
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn test_catalog_managed_resolution_race_keeps_initial_snapshot_consistent() {
+        register_handlers(None);
+        let server = MockServer::start_async().await;
+        let table_dir = catalog_managed_test_table();
+        let commit1 = staged_commit(&table_dir, 1, "11111111-1111-4111-8111-111111111111", 2);
+        let commit2 = staged_commit(&table_dir, 2, "22222222-2222-4222-8222-222222222222", 3);
+        let location = reqwest::Url::from_directory_path(table_dir.path())
+            .unwrap()
+            .to_string();
+        let table_mock = mock_managed_table_sequence(
+            &server,
+            vec![
+                managed_table_response(&location, "table-id", vec![commit1.clone()], 1),
+                managed_table_response(&location, "table-id", vec![commit1, commit2], 2),
+            ],
+        )
+        .await;
+        let credentials_mock =
+            mock_managed_credentials_for(&server, "catalog", "schema", "table", &location).await;
+
+        let mut table = open_table_with_storage_options(
+            reqwest::Url::parse("uc://catalog.schema.table").unwrap(),
             mock_storage_options(&server, Some("read")),
         )
         .await
         .unwrap();
-        deltalake_core::checkpoints::create_checkpoint(&table)
-            .await
-            .unwrap();
-        assert!(
-            table_dir
-                .path()
-                .join("_delta_log/00000000000000000000.checkpoint.parquet")
-                .is_file()
-        );
-        let table_calls_before = table_mock.calls_async().await;
-        let credential_calls_before = credentials_mock.calls_async().await;
+        assert_eq!(table.version(), Some(1));
+        table_mock.assert_calls_async(1).await;
 
-        let _ = tracing_subscriber::fmt()
-            .with_env_filter(
-                "deltalake_catalog_unity=debug,deltalake_core::kernel::snapshot::timing=debug",
-            )
-            .with_span_events(FmtSpan::CLOSE)
-            .with_test_writer()
-            .try_init();
+        table.update_state().await.unwrap();
+        assert_eq!(table.version(), Some(2));
+        table_mock.assert_calls_async(2).await;
+        credentials_mock.assert_calls_async(1).await;
+    }
 
-        for sample in 1..=3 {
-            let started = Instant::now();
-            let table = open_table_with_storage_options(
-                table_url.clone(),
-                mock_storage_options(&server, Some("read")),
-            )
-            .await
-            .unwrap();
-            assert_eq!(table.version(), Some(0));
-            eprintln!(
-                "catalog-managed checkpoint mock open sample {sample}: {:?}",
-                started.elapsed()
-            );
-        }
+    #[tokio::test(flavor = "multi_thread")]
+    async fn test_non_catalog_managed_request_counts_are_unchanged() {
+        register_handlers(None);
+        let server = MockServer::start_async().await;
+        let location = reqwest::Url::from_file_path(TestTables::Simple.as_path())
+            .unwrap()
+            .to_string();
+        let delta_response = json!({
+            "metadata": {
+                "etag": "etag",
+                "table-type": "MANAGED",
+                "table-uuid": "table-id",
+                "location": location,
+                "created-time": 0,
+                "updated-time": 0,
+                "columns": {"type": "struct", "fields": []},
+                "partition-columns": [],
+                "properties": {},
+                "last-commit-version": 0,
+                "last-commit-timestamp-ms": 0
+            },
+            "commits": [],
+            "latest-table-version": 0
+        });
+        let delta_mock = server
+            .mock_async(move |when, then| {
+                when.method(GET).path(
+                    "/api/2.1/unity-catalog/delta/v1/catalogs/catalog/schemas/schema/tables/table",
+                );
+                then.status(200).json_body(delta_response);
+            })
+            .await;
+        let table_mock = mock_table(&server, &location).await;
+        let credentials_mock = server
+            .mock_async(|when, then| {
+                when.method(POST)
+                    .path("/api/2.1/unity-catalog/temporary-table-credentials")
+                    .json_body(json!({"table_id": "table-id", "operation": "READ"}));
+                then.status(200).json_body(temporary_credentials(&location));
+            })
+            .await;
 
-        assert_eq!(table_mock.calls_async().await - table_calls_before, 3);
-        assert_eq!(
-            credentials_mock.calls_async().await - credential_calls_before,
-            3
-        );
+        let table = open_table_with_storage_options(
+            reqwest::Url::parse("uc://catalog.schema.table").unwrap(),
+            mock_storage_options(&server, Some("read")),
+        )
+        .await
+        .unwrap();
+        assert!(table.version().is_some());
+        delta_mock.assert_calls_async(2).await;
+        table_mock.assert_calls_async(1).await;
+        credentials_mock.assert_calls_async(1).await;
     }
 
     #[tokio::test(flavor = "multi_thread")]

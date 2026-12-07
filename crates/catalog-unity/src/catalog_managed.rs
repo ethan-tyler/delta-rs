@@ -15,6 +15,7 @@ use deltalake_core::logstore::{
 use std::fmt::Debug;
 use std::sync::atomic::{AtomicI64, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use deltalake_core::{DeltaResult, DeltaTableError, Path};
 use tracing::{Instrument, debug_span, warn};
@@ -34,6 +35,10 @@ pub struct CommitList {
 #[async_trait]
 pub trait CommitCoordinator: Send + Sync + Debug {
     fn table_uuid(&self) -> &str;
+    /// Consume an optional response reserved for the initial snapshot's catalog log tail.
+    fn take_initial_commits(&self) -> Option<CommitList> {
+        None
+    }
     async fn get_commits(&self) -> DeltaResult<CommitList>;
     async fn publish(&self, store: &ObjectStoreRef, up_to: Version) -> DeltaResult<()>;
 }
@@ -57,10 +62,18 @@ pub struct UnityCommitCoordinator {
     target: TableIdentifier,
     table_uuid: String,
     store: ObjectStoreRef,
-    /// The resolution response is consumed exactly once by the initial snapshot. Every later
-    /// refresh bypasses this slot and queries the catalog, so this is not a stale response cache.
-    initial_commits: Mutex<Option<CommitList>>,
+    /// Only `CatalogManagedLogStore::catalog_log_tail` may consume this response. All coordinator
+    /// reads query the catalog, and an initial response expires before a deferred snapshot load.
+    initial_commits: Mutex<Option<InitialCommitList>>,
     last_published_version: AtomicI64,
+}
+
+pub(crate) const INITIAL_RESPONSE_TTL: Duration = Duration::from_secs(30);
+
+#[derive(Debug)]
+struct InitialCommitList {
+    commits: CommitList,
+    loaded_at: Instant,
 }
 
 fn commit_list_from_response(resp: LoadTableResponse) -> (CommitList, i64) {
@@ -95,24 +108,42 @@ impl UnityCommitCoordinator {
     pub fn new(
         rest: Arc<UCDeltaTableClient>,
         update: Arc<UCUpdateTableRestClient>,
-        target: TableIdentifier,
+        catalog: impl Into<String>,
+        schema: impl Into<String>,
+        table: impl Into<String>,
         table_uuid: impl Into<String>,
         store: ObjectStoreRef,
-        initial_response: Option<LoadTableResponse>,
     ) -> Self {
-        let (initial_commits, last_published_version) = initial_response
-            .map(commit_list_from_response)
-            .map(|(commits, version)| (Some(commits), version))
-            .unwrap_or((None, -1));
         Self {
             rest,
             update,
-            target,
+            target: TableIdentifier::new(catalog, schema, table),
             table_uuid: table_uuid.into(),
             store,
-            initial_commits: Mutex::new(initial_commits),
-            last_published_version: AtomicI64::new(last_published_version),
+            initial_commits: Mutex::new(None),
+            last_published_version: AtomicI64::new(-1),
         }
+    }
+
+    /// Seed the response used only by the first snapshot's catalog log tail.
+    pub fn with_initial_response(self, response: LoadTableResponse) -> Self {
+        self.with_initial_response_at(response, Instant::now())
+    }
+
+    pub(crate) fn with_initial_response_at(
+        mut self,
+        response: LoadTableResponse,
+        loaded_at: Instant,
+    ) -> Self {
+        let (commits, last_published_version) = commit_list_from_response(response);
+        self.last_published_version
+            .store(last_published_version, Ordering::Relaxed);
+        *self
+            .initial_commits
+            .get_mut()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) =
+            Some(InitialCommitList { commits, loaded_at });
+        self
     }
 
     fn target(&self) -> TableIdentifier {
@@ -319,21 +350,26 @@ impl CommitCoordinator for UnityCommitCoordinator {
         &self.table_uuid
     }
 
-    async fn get_commits(&self) -> DeltaResult<CommitList> {
-        if let Some(initial) = self
+    fn take_initial_commits(&self) -> Option<CommitList> {
+        let initial = self
             .initial_commits
             .lock()
-            .expect("initial catalog response mutex poisoned")
-            .take()
-        {
-            tracing::debug!(
-                max_version = initial.max_version,
-                commits = initial.commits.len(),
-                "using the one-shot load-table response from uc:// resolution"
-            );
-            return Ok(initial);
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take()?;
+        let age = Instant::now().saturating_duration_since(initial.loaded_at);
+        if age > INITIAL_RESPONSE_TTL {
+            tracing::debug!(?age, "discarding expired initial load-table response");
+            return None;
         }
+        tracing::debug!(
+            max_version = initial.commits.max_version,
+            commits = initial.commits.commits.len(),
+            "using the one-shot load-table response for the initial snapshot"
+        );
+        Some(initial.commits)
+    }
 
+    async fn get_commits(&self) -> DeltaResult<CommitList> {
         let resp = self
             .rest
             .load_table(
@@ -459,7 +495,10 @@ impl<C: CommitCoordinator + Committer + 'static> LogStore for CatalogManagedLogS
     }
 
     async fn catalog_log_tail(&self) -> DeltaResult<Option<CatalogLogTail>> {
-        let list = self.coordinator.get_commits().await?;
+        let list = match self.coordinator.take_initial_commits() {
+            Some(initial) => initial,
+            None => self.coordinator.get_commits().await?,
+        };
         let mut base = self.config.location().clone();
         if !base.path().ends_with('/') {
             base.set_path(&format!("{}/", base.path()));
@@ -513,7 +552,10 @@ mod tests {
     use deltalake_core::kernel::CommitInfo;
     use deltalake_core::logstore::StorageConfig;
     use deltalake_core::logstore::object_store::memory::InMemory;
+    use httpmock::prelude::*;
     use reqwest::Url;
+    use serde_json::json;
+    use unity_catalog_delta_rest_client::ClientConfig;
 
     /// Test double: serves a fixed `CommitList` for reads.
     #[derive(Debug)]
@@ -826,5 +868,121 @@ mod tests {
             classify_attempt(published.as_ref(), 3, OURS, None, &all_published(3)).await,
             None
         );
+    }
+
+    fn load_table_response(latest: i64) -> serde_json::Value {
+        json!({
+            "metadata": {
+                "etag": "etag",
+                "table-type": "MANAGED",
+                "table-uuid": TABLE_UUID,
+                "location": "memory:///table",
+                "created-time": 0,
+                "updated-time": 0,
+                "columns": {"type": "struct", "fields": []},
+                "partition-columns": [],
+                "properties": {"delta.feature.catalogManaged": "supported"},
+                "last-commit-version": 0,
+                "last-commit-timestamp-ms": 0
+            },
+            "commits": [],
+            "latest-table-version": latest
+        })
+    }
+
+    fn rest_clients(
+        server: &MockServer,
+    ) -> (Arc<UCDeltaTableClient>, Arc<UCUpdateTableRestClient>) {
+        let config = ClientConfig::build(server.base_url(), "token")
+            .build()
+            .unwrap();
+        (
+            Arc::new(UCDeltaTableClient::new(config.clone()).unwrap()),
+            Arc::new(UCUpdateTableRestClient::new(config).unwrap()),
+        )
+    }
+
+    #[tokio::test]
+    async fn second_get_commits_requeries_catalog() {
+        let server = MockServer::start_async().await;
+        let response = load_table_response(2);
+        let table_mock = server
+            .mock_async(move |when, then| {
+                when.method(GET).path(
+                    "/api/2.1/unity-catalog/delta/v1/catalogs/catalog/schemas/schema/tables/table",
+                );
+                then.status(200).json_body(response);
+            })
+            .await;
+        let (rest, update) = rest_clients(&server);
+        let initial: LoadTableResponse = serde_json::from_value(load_table_response(1)).unwrap();
+        let coordinator = Arc::new(
+            UnityCommitCoordinator::new(
+                rest,
+                update,
+                "catalog",
+                "schema",
+                "table",
+                TABLE_UUID,
+                store(),
+            )
+            .with_initial_response(initial),
+        );
+
+        assert_eq!(coordinator.get_commits().await.unwrap().max_version, 2);
+        assert_eq!(coordinator.get_commits().await.unwrap().max_version, 2);
+        table_mock.assert_calls_async(2).await;
+
+        let url = Url::parse("memory:///cat.schema.table").unwrap();
+        let config = LogStoreConfig::new(&url, StorageConfig::default());
+        let log_store = CatalogManagedLogStore::new(store(), store(), config, coordinator);
+        assert_eq!(
+            log_store
+                .catalog_log_tail()
+                .await
+                .unwrap()
+                .unwrap()
+                .max_version,
+            1
+        );
+        table_mock.assert_calls_async(2).await;
+    }
+
+    #[tokio::test]
+    async fn expired_initial_response_requeries_before_snapshot_tail() {
+        let server = MockServer::start_async().await;
+        let response = load_table_response(2);
+        let table_mock = server
+            .mock_async(move |when, then| {
+                when.method(GET).path(
+                    "/api/2.1/unity-catalog/delta/v1/catalogs/catalog/schemas/schema/tables/table",
+                );
+                then.status(200).json_body(response);
+            })
+            .await;
+        let (rest, update) = rest_clients(&server);
+        let initial: LoadTableResponse = serde_json::from_value(load_table_response(1)).unwrap();
+        let coordinator = Arc::new(
+            UnityCommitCoordinator::new(
+                rest,
+                update,
+                "catalog",
+                "schema",
+                "table",
+                TABLE_UUID,
+                store(),
+            )
+            .with_initial_response_at(
+                initial,
+                Instant::now() - INITIAL_RESPONSE_TTL - Duration::from_secs(1),
+            ),
+        );
+        let url = Url::parse("memory:///cat.schema.table").unwrap();
+        let config = LogStoreConfig::new(&url, StorageConfig::default());
+        let log_store = CatalogManagedLogStore::new(store(), store(), config, coordinator);
+
+        let tail = log_store.catalog_log_tail().await.unwrap().unwrap();
+        assert_eq!(tail.max_version, 2);
+        table_mock.assert_calls_async(1).await;
     }
 }
