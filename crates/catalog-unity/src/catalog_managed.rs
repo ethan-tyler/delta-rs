@@ -13,14 +13,14 @@ use deltalake_core::logstore::{
     ObjectStoreRef, PayloadKind, commit_uri_from_version, get_actions,
 };
 use std::fmt::Debug;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicI64, Ordering};
+use std::sync::{Arc, Mutex};
 
 use deltalake_core::{DeltaResult, DeltaTableError, Path};
-use tracing::warn;
+use tracing::{Instrument, debug_span, warn};
 use unity_catalog_delta_client_api::{
-    Commit, DeltaTableRequirement, DeltaTableUpdate, Error as UCError, TableIdentifier,
-    UpdateTableClient, UpdateTableRequest,
+    Commit, DeltaTableRequirement, DeltaTableUpdate, Error as UCError, LoadTableResponse,
+    TableIdentifier, UpdateTableClient, UpdateTableRequest,
 };
 use unity_catalog_delta_rest_client::{UCDeltaTableClient, UCUpdateTableRestClient};
 use uuid::Uuid;
@@ -54,38 +54,69 @@ fn staged_file_name(file_name: &str) -> DeltaResult<String> {
 pub struct UnityCommitCoordinator {
     rest: Arc<UCDeltaTableClient>,
     update: Arc<UCUpdateTableRestClient>,
-    catalog: String,
-    schema: String,
-    table: String,
+    target: TableIdentifier,
     table_uuid: String,
     store: ObjectStoreRef,
+    /// The resolution response is consumed exactly once by the initial snapshot. Every later
+    /// refresh bypasses this slot and queries the catalog, so this is not a stale response cache.
+    initial_commits: Mutex<Option<CommitList>>,
     last_published_version: AtomicI64,
+}
+
+fn commit_list_from_response(resp: LoadTableResponse) -> (CommitList, i64) {
+    let raw_max_version = resp
+        .latest_table_version
+        .or(resp.metadata.last_commit_version)
+        .unwrap_or(-1);
+
+    let last_published_version = resp
+        .commits
+        .iter()
+        .map(|c| c.version - 1)
+        .min()
+        .unwrap_or(raw_max_version);
+
+    let max_version = if raw_max_version < 0 {
+        0
+    } else {
+        raw_max_version as u64
+    };
+
+    (
+        CommitList {
+            commits: resp.commits,
+            max_version,
+        },
+        last_published_version,
+    )
 }
 
 impl UnityCommitCoordinator {
     pub fn new(
         rest: Arc<UCDeltaTableClient>,
         update: Arc<UCUpdateTableRestClient>,
-        catalog: impl Into<String>,
-        schema: impl Into<String>,
-        table: impl Into<String>,
+        target: TableIdentifier,
         table_uuid: impl Into<String>,
         store: ObjectStoreRef,
+        initial_response: Option<LoadTableResponse>,
     ) -> Self {
+        let (initial_commits, last_published_version) = initial_response
+            .map(commit_list_from_response)
+            .map(|(commits, version)| (Some(commits), version))
+            .unwrap_or((None, -1));
         Self {
             rest,
             update,
-            catalog: catalog.into(),
-            schema: schema.into(),
-            table: table.into(),
+            target,
             table_uuid: table_uuid.into(),
             store,
-            last_published_version: AtomicI64::new(-1),
+            initial_commits: Mutex::new(initial_commits),
+            last_published_version: AtomicI64::new(last_published_version),
         }
     }
 
     fn target(&self) -> TableIdentifier {
-        TableIdentifier::new(&self.catalog, &self.schema, &self.table)
+        self.target.clone()
     }
 
     fn update_request(
@@ -289,37 +320,40 @@ impl CommitCoordinator for UnityCommitCoordinator {
     }
 
     async fn get_commits(&self) -> DeltaResult<CommitList> {
+        if let Some(initial) = self
+            .initial_commits
+            .lock()
+            .expect("initial catalog response mutex poisoned")
+            .take()
+        {
+            tracing::debug!(
+                max_version = initial.max_version,
+                commits = initial.commits.len(),
+                "using the one-shot load-table response from uc:// resolution"
+            );
+            return Ok(initial);
+        }
+
         let resp = self
             .rest
-            .load_table(&self.catalog, &self.schema, &self.table)
+            .load_table(
+                &self.target.catalog,
+                &self.target.schema,
+                &self.target.table,
+            )
+            .instrument(debug_span!(
+                "unity_catalog.load_table",
+                source = "commit_coordinator"
+            ))
             .await
             .map_err(UnityCatalogError::from)?;
 
-        let raw_max_version = resp
-            .latest_table_version
-            .or(resp.metadata.last_commit_version)
-            .unwrap_or(-1);
-
-        let last_published_version = resp
-            .commits
-            .iter()
-            .map(|c| c.version - 1)
-            .min()
-            .unwrap_or(raw_max_version);
+        let (list, last_published_version) = commit_list_from_response(resp);
 
         self.last_published_version
             .fetch_max(last_published_version, Ordering::Relaxed);
 
-        let max_version = if raw_max_version < 0 {
-            0
-        } else {
-            raw_max_version as u64
-        };
-
-        Ok(CommitList {
-            commits: resp.commits,
-            max_version,
-        })
+        Ok(list)
     }
 
     async fn publish(&self, store: &ObjectStoreRef, up_to: Version) -> DeltaResult<()> {
