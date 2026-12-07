@@ -645,6 +645,17 @@ impl ExecutionPlan for DeltaScanExec {
             ));
         }
 
+        // Provider planning already attached this predicate to the Parquet source for
+        // statistics, page-index, bloom-filter, and optional row-level filtering. Forwarding
+        // the retained inexact FilterExec predicate would AND the same expression onto the
+        // Parquet predicate again.
+        if self.scan_plan.parquet_predicate.is_some() {
+            return Ok(FilterDescription::all_unsupported(
+                &parent_filters,
+                &self.children(),
+            ));
+        }
+
         // Parent filters are bound against the logical output schema. For column mapped tables
         // the child parquet schema uses physical column names, so pushing the parent filter
         // through this exec again can rewrite it against the wrong child field. Provider level

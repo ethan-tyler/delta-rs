@@ -968,6 +968,7 @@ async fn get_read_plan(
 
     let pq_options = crate::datafile::ReaderProperties::default().to_table_parquet_options(state);
     let metadata_size_hint = pq_options.global.metadata_size_hint;
+    let pushdown_filters = pq_options.global.pushdown_filters;
 
     let mut full_read_schema = SchemaBuilder::from(parquet_read_schema.as_ref().clone());
     full_read_schema.push(file_id_field.as_ref().clone().with_nullable(true));
@@ -1016,7 +1017,7 @@ async fn get_read_plan(
                         Ok(rewritten) => {
                             file_source = file_source
                                 .with_predicate(rewritten)
-                                .with_pushdown_filters(true);
+                                .with_pushdown_filters(pushdown_filters);
                         }
                         Err(err) => {
                             debug!(

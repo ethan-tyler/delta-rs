@@ -493,8 +493,7 @@ pub(crate) fn supports_filters_pushdown(
     // Parquet predicate pushdown is enabled only when we can safely apply it at read time.
     // Deletion vectors require preserving row order for selection masks, and row tracking
     // disables predicate pushdown in the read plan.
-    let parquet_pushdown_enabled = scan_config.enable_parquet_pushdown
-        && !config.is_feature_enabled(&TableFeature::RowTracking)
+    let parquet_pushdown_enabled = !config.is_feature_enabled(&TableFeature::RowTracking)
         && !config.is_feature_enabled(&TableFeature::DeletionVectors);
     filter
         .iter()
@@ -530,8 +529,7 @@ pub(super) fn process_filters(
         .as_deref()
         .unwrap_or(FILE_ID_COLUMN_DEFAULT);
 
-    let parquet_pushdown_enabled = scan_config.enable_parquet_pushdown
-        && !config.is_feature_enabled(&TableFeature::RowTracking)
+    let parquet_pushdown_enabled = !config.is_feature_enabled(&TableFeature::RowTracking)
         && !config.is_feature_enabled(&TableFeature::DeletionVectors);
     let (parquet, kernel): (Vec<_>, Vec<_>) = filters
         .iter()

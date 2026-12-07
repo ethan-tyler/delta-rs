@@ -1031,6 +1031,7 @@ mod tests {
     struct ParquetPredicateVisitor {
         predicate: Option<String>,
         pruning_predicate: Option<String>,
+        pushdown_filters: Option<bool>,
     }
 
     impl ExecutionPlanVisitor for ParquetPredicateVisitor {
@@ -1050,6 +1051,12 @@ mod tests {
             else {
                 return Ok(true);
             };
+            self.pushdown_filters = Some(
+                parquet_source
+                    .table_parquet_options()
+                    .global
+                    .pushdown_filters,
+            );
             let Some(predicate) = parquet_source.filter() else {
                 return Ok(true);
             };
@@ -1640,6 +1647,70 @@ mod tests {
                 pruning_predicate.contains(expected),
                 "expected pruning predicate to reference {expected}, got {pruning_predicate}",
             );
+        }
+
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_scan_honors_session_parquet_pushdown_without_duplicate_predicate() -> TestResult {
+        assert_eq!(
+            DeltaScanConfig::new().enable_parquet_pushdown,
+            datafusion::common::config::ConfigOptions::new()
+                .execution
+                .parquet
+                .pushdown_filters,
+            "a provider built without a session should follow DataFusion's default",
+        );
+
+        let table = create_in_memory_id_table_with_rows((0..10).collect()).await?;
+        for pushdown_filters in [false, true] {
+            let session = Arc::new(create_session().into_inner());
+            session
+                .state_ref()
+                .write()
+                .config_mut()
+                .options_mut()
+                .execution
+                .parquet
+                .pushdown_filters = pushdown_filters;
+            let provider = table
+                .table_provider()
+                .with_session(Arc::new(session.state()))
+                .await?;
+            session.register_table("delta_table", provider)?;
+
+            let plan = session
+                .sql("SELECT id FROM delta_table WHERE id >= 3 AND id < 7")
+                .await?
+                .create_physical_plan()
+                .await?;
+            let mut visitor = ParquetPredicateVisitor::default();
+            visit_execution_plan(plan.as_ref(), &mut visitor)?;
+
+            assert_eq!(visitor.pushdown_filters, Some(pushdown_filters));
+            let predicate = visitor
+                .predicate
+                .expect("the filter should always be attached for parquet pruning");
+            assert_eq!(
+                predicate.matches("id@0").count(),
+                2,
+                "each conjunct should occur once in the parquet predicate: {predicate}",
+            );
+
+            let batches = datafusion::physical_plan::collect(plan, session.task_ctx()).await?;
+            let ids = batches
+                .iter()
+                .flat_map(|batch| {
+                    batch
+                        .column(0)
+                        .as_primitive::<Int64Type>()
+                        .values()
+                        .iter()
+                        .copied()
+                })
+                .collect::<Vec<_>>();
+            assert_eq!(ids, [3, 4, 5, 6]);
         }
 
         Ok(())

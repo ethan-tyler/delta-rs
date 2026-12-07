@@ -188,7 +188,7 @@ impl DeltaScanConfig {
         Self {
             file_column_name: None,
             wrap_partition_values: true,
-            enable_parquet_pushdown: true,
+            enable_parquet_pushdown: ConfigOptions::new().execution.parquet.pushdown_filters,
             schema_force_view_types: true,
             schema: None,
         }
