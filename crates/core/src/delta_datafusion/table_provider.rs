@@ -81,7 +81,7 @@ pub struct DeltaScanConfigBuilder {
     pub(super) file_column_name: Option<String>,
     /// Whether to wrap partition values in a dictionary encoding to potentially save space
     pub(super) wrap_partition_values: Option<bool>,
-    /// Whether to push down filter in end result or just prune the files
+    /// Whether to permit Parquet row-filter pushdown when the session also enables it
     pub(super) enable_parquet_pushdown: bool,
     /// Schema to scan table with
     pub(super) schema: Option<SchemaRef>,
@@ -126,8 +126,8 @@ impl DeltaScanConfigBuilder {
         self
     }
 
-    /// Allow pushdown of the scan filter
-    /// When disabled the filter will only be used for pruning files
+    /// Permit Parquet row-filter pushdown when the session also enables it.
+    /// When disabled, the filter is used only for Parquet pruning.
     pub fn with_parquet_pushdown(mut self, pushdown: bool) -> Self {
         self.enable_parquet_pushdown = pushdown;
         self
@@ -167,7 +167,7 @@ pub struct DeltaScanConfig {
     pub file_column_name: Option<String>,
     /// Wrap partition values in a dictionary encoding, defaults to true
     pub wrap_partition_values: bool,
-    /// Allow pushdown of the scan filter, defaults to true
+    /// Permit Parquet row-filter pushdown when the session also enables it, defaults to true
     pub enable_parquet_pushdown: bool,
     /// If true, parquet reader will read columns of `Utf8`/`Utf8Large`
     /// with Utf8View, and `Binary`/`BinaryLarge` with `BinaryView`
@@ -194,14 +194,16 @@ impl DeltaScanConfig {
         }
     }
 
-    /// Create a config seeded from an active DataFusion [`Session`], inheriting its
-    /// Parquet pushdown and view-type settings so the scan matches the session's behavior.
+    /// Create a config seeded from an active DataFusion [`Session`].
+    ///
+    /// Parquet row-filter pushdown remains permitted by default and is decided from the active
+    /// session when the scan is planned. View-type settings are inherited here.
     pub fn new_from_session(session: &dyn Session) -> Self {
         let config_options = session.config().options();
         Self {
             file_column_name: None,
             wrap_partition_values: true,
-            enable_parquet_pushdown: config_options.execution.parquet.pushdown_filters,
+            enable_parquet_pushdown: true,
             schema_force_view_types: config_options.execution.parquet.schema_force_view_types,
             schema: None,
         }
@@ -219,7 +221,8 @@ impl DeltaScanConfig {
         self
     }
 
-    /// Allow pushdown of the scan filter
+    /// Permit Parquet row-filter pushdown when the session also enables it.
+    /// When disabled, the filter is used only for Parquet pruning.
     pub fn with_parquet_pushdown(mut self, pushdown: bool) -> Self {
         self.enable_parquet_pushdown = pushdown;
         self
@@ -816,6 +819,12 @@ mod tests {
             err.to_string()
                 .contains("Unable to add file path column since column with name file_col exists")
         );
+    }
+
+    #[test]
+    fn test_parquet_pushdown_defaults_allow_the_session_to_decide() {
+        assert!(DeltaScanConfig::new().enable_parquet_pushdown);
+        assert!(DeltaScanConfigBuilder::new().enable_parquet_pushdown);
     }
 
     #[tokio::test]
