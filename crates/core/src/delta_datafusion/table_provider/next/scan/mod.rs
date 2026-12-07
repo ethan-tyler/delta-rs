@@ -1229,7 +1229,7 @@ mod tests {
     use datafusion::{
         error::DataFusionError,
         physical_plan::collect,
-        prelude::{col, lit},
+        prelude::{SessionContext, col, lit},
     };
     use delta_kernel::FileMeta;
     use object_store::{ObjectStoreExt as _, memory::InMemory, path::Path};
@@ -1249,6 +1249,19 @@ mod tests {
     };
 
     use super::{plan::build_parquet_predicate_schema, *};
+
+    fn create_parquet_pushdown_session() -> Arc<SessionContext> {
+        let session = Arc::new(create_session().into_inner());
+        session
+            .state_ref()
+            .write()
+            .config_mut()
+            .options_mut()
+            .execution
+            .parquet
+            .pushdown_filters = true;
+        session
+    }
 
     #[test]
     fn test_partitioned_files_to_file_groups_respects_dictionary_cardinality_limit() {
@@ -2297,7 +2310,7 @@ mod tests {
     async fn test_parquet_plan_predicate() -> TestResult {
         let store = Arc::new(InMemory::new());
         let store_url = Url::parse("memory:///")?;
-        let session = Arc::new(create_session().into_inner());
+        let session = create_parquet_pushdown_session();
         session
             .runtime_env()
             .register_object_store(&store_url, store.clone());
@@ -2429,7 +2442,7 @@ mod tests {
 
         let store = Arc::new(InMemory::new());
         let store_url = Url::parse("memory:///")?;
-        let session = Arc::new(create_session().into_inner());
+        let session = create_parquet_pushdown_session();
         session
             .runtime_env()
             .register_object_store(&store_url, store.clone());
@@ -2503,7 +2516,7 @@ mod tests {
     async fn test_predicate_pushdown_allows_sql_literal_against_view_schema() -> TestResult {
         let store = Arc::new(InMemory::new());
         let store_url = Url::parse("memory:///")?;
-        let session = Arc::new(create_session().into_inner());
+        let session = create_parquet_pushdown_session();
         session
             .runtime_env()
             .register_object_store(&store_url, store.clone());
@@ -2577,7 +2590,7 @@ mod tests {
     async fn test_predicate_pushdown_allows_physical_column_mapping_names() -> TestResult {
         let store = Arc::new(InMemory::new());
         let store_url = Url::parse("memory:///")?;
-        let session = Arc::new(create_session().into_inner());
+        let session = create_parquet_pushdown_session();
         session
             .runtime_env()
             .register_object_store(&store_url, store.clone());
@@ -2666,7 +2679,7 @@ mod tests {
 
         let store = Arc::new(InMemory::new());
         let store_url = Url::parse("memory:///")?;
-        let session = Arc::new(create_session().into_inner());
+        let session = create_parquet_pushdown_session();
         session
             .runtime_env()
             .register_object_store(&store_url, store.clone());

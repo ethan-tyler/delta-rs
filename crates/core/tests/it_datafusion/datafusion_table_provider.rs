@@ -153,6 +153,14 @@ async fn test_all_primitive_types() -> TestResult<()> {
     assert_batches_sorted_eq!(&expected, &batches);
 
     // Also test with a predicate
+    session
+        .state_ref()
+        .write()
+        .config_mut()
+        .options_mut()
+        .execution
+        .parquet
+        .pushdown_filters = true;
     let pred = col("float64").gt(lit(2.0_f64));
     let plan = provider
         .scan(&session.state(), Some(&vec![1, 3, 6]), &[pred], None)

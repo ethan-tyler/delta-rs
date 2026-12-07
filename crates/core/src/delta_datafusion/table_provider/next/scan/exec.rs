@@ -1084,6 +1084,7 @@ mod tests {
             coalesce_partitions::CoalescePartitionsExec,
             collect, collect_partitioned,
             filter_pushdown::{FilterPushdownPhase, PushedDown},
+            metrics::MetricValue,
             repartition::RepartitionExec,
             statistics::StatisticsContext,
         },
@@ -2277,6 +2278,44 @@ mod tests {
         Ok(dir)
     }
 
+    fn physical_dv_fixture_with_prunable_non_dv_file() -> TestResult<tempfile::TempDir> {
+        use parquet::arrow::ArrowWriter;
+
+        let dir = physical_dv_fixture()?;
+        let path = dir.path().join("part-1.parquet");
+        let schema = Arc::new(Schema::new(vec![Field::new("id", DataType::Int64, false)]));
+        let mut writer = ArrowWriter::try_new(std::fs::File::create(&path)?, schema.clone(), None)?;
+        for ids in [vec![6, 7, 8], vec![9, 10, 11]] {
+            writer.write(&RecordBatch::try_new(
+                schema.clone(),
+                vec![Arc::new(arrow_array::Int64Array::from(ids))],
+            )?)?;
+            writer.flush()?;
+        }
+        writer.close()?;
+
+        let log = dir.path().join("_delta_log/00000000000000000000.json");
+        let mut actions: Vec<serde_json::Value> = std::fs::read_to_string(&log)?
+            .lines()
+            .map(serde_json::from_str)
+            .collect::<Result<_, _>>()?;
+        let add = actions
+            .iter_mut()
+            .find(|action| action["add"]["path"] == "part-1.parquet")
+            .expect("fixture must contain the non-DV file");
+        add["add"]["size"] = serde_json::json!(std::fs::metadata(&path)?.len());
+        add["add"]["stats"] = serde_json::json!(serde_json::json!({"numRecords": 6}).to_string());
+        std::fs::write(
+            log,
+            actions
+                .iter()
+                .map(serde_json::Value::to_string)
+                .collect::<Vec<_>>()
+                .join("\n"),
+        )?;
+        Ok(dir)
+    }
+
     fn physical_dv_fixture_without_ordinals() -> TestResult<tempfile::TempDir> {
         use parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
         use parquet::file::metadata::{ParquetMetaData, ParquetMetaDataWriter, RowGroupMetaData};
@@ -2441,6 +2480,73 @@ mod tests {
             .await
             .expect_err("reserved file column name must be rejected");
         assert!(error.to_string().contains("physical position"));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_dv_feature_pruning_depends_on_selected_vectors() -> TestResult {
+        fn metric_sum(plan: &Arc<dyn ExecutionPlan>, name: &str) -> usize {
+            let own = plan
+                .metrics()
+                .and_then(|metrics| metrics.sum_by_name(name))
+                .map(|value| match &value {
+                    MetricValue::PruningMetrics {
+                        pruning_metrics, ..
+                    } => pruning_metrics.pruned(),
+                    _ => value.as_usize(),
+                })
+                .unwrap_or_default();
+            own + plan
+                .children()
+                .into_iter()
+                .map(|child| metric_sum(child, name))
+                .sum::<usize>()
+        }
+
+        let fixture = physical_dv_fixture_with_prunable_non_dv_file()?;
+        let table =
+            crate::open_table(url::Url::from_directory_path(fixture.path()).unwrap()).await?;
+        let session = Arc::new(create_session().into_inner());
+
+        let without_dv = table
+            .table_provider()
+            .with_file_paths(["part-1.parquet"])
+            .await?;
+        session.register_table("without_dv", without_dv)?;
+        let without_dv_plan = session
+            .sql("SELECT id FROM without_dv WHERE id >= 9 ORDER BY id")
+            .await?
+            .create_physical_plan()
+            .await?;
+        let without_dv_batches = collect(Arc::clone(&without_dv_plan), session.task_ctx()).await?;
+        assert_batches_sorted_eq!(
+            [
+                "+----+", "| id |", "+----+", "| 9  |", "| 10 |", "| 11 |", "+----+",
+            ],
+            &without_dv_batches
+        );
+        assert!(
+            metric_sum(&without_dv_plan, "row_groups_pruned_statistics") > 0,
+            "the predicate should prune the first row group when selected files have no DVs",
+        );
+
+        let with_dv = table
+            .table_provider()
+            .with_file_paths(["part-0.parquet"])
+            .await?;
+        session.register_table("with_dv", with_dv)?;
+        let with_dv_batches = session
+            .sql("SELECT id FROM with_dv WHERE id >= 1 ORDER BY id")
+            .await?
+            .collect()
+            .await?;
+        assert_batches_sorted_eq!(
+            [
+                "+----+", "| id |", "+----+", "| 1  |", "| 3  |", "| 5  |", "+----+",
+            ],
+            &with_dv_batches
+        );
+
         Ok(())
     }
 
