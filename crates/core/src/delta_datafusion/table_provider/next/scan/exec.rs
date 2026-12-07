@@ -683,14 +683,19 @@ impl ExecutionPlan for DeltaScanExec {
             ));
         }
 
-        // Parent filters are bound against the logical output schema. For column mapped tables,
-        // keep static filters at this boundary unless provider planning already attached their
-        // physical form. Dynamic filters still use the adapter below so TopK and join filters can
-        // reach Parquet when their columns are available.
-        let has_column_mapping = self
+        // Parent filters are bound against the logical output schema. Keep all filters at this
+        // boundary for column-mapped tables until dynamic-filter rewriting across renamed columns
+        // has dedicated correctness coverage.
+        if self
             .scan_plan
             .table_configuration()
-            .is_feature_enabled(&TableFeature::ColumnMapping);
+            .is_feature_enabled(&TableFeature::ColumnMapping)
+        {
+            return Ok(FilterDescription::all_unsupported(
+                &parent_filters,
+                &self.children(),
+            ));
+        }
         let parquet_source_predicates = self.parquet_source_predicates();
 
         let adapter_factory = DeltaPhysicalExprAdapterFactory;
@@ -703,8 +708,6 @@ impl ExecutionPlan for DeltaScanExec {
                 parent_filters
                     .iter()
                     .map(|filter| {
-                        let contains_dynamic_filter =
-                            DynamicFilterTracking::classify(filter).contains_dynamic_filter();
                         if self.references_delta_materialized_column(filter) {
                             // DataFusion has no public API for mixed parent filter support.
                             // Pass an impossible child column to `from_children`; DataFusion
@@ -714,12 +717,14 @@ impl ExecutionPlan for DeltaScanExec {
                                 usize::MAX,
                             )) as Arc<dyn PhysicalExpr>)
                         } else {
+                            let contains_dynamic_filter =
+                                DynamicFilterTracking::classify(filter).contains_dynamic_filter();
                             let adapted = adapter.rewrite(Arc::clone(filter))?;
                             if !contains_dynamic_filter
-                                && (Self::predicate_is_already_attached(
+                                && Self::predicate_is_already_attached(
                                     &adapted,
                                     &parquet_source_predicates,
-                                ) || has_column_mapping)
+                                )
                             {
                                 Ok(Arc::new(Column::new(
                                     DELTA_MATERIALIZED_PUSHDOWN_SENTINEL,
@@ -1558,21 +1563,28 @@ mod tests {
             .downcast_ref::<DeltaScanExec>()
             .expect("expected DeltaScanExec");
 
-        let filter = session.state().create_physical_expr(
+        let static_filter = session.state().create_physical_expr(
             col(r#""Super Name""#).eq(lit(ScalarValue::Utf8View(Some("Timothy Lamb".to_string())))),
             &exec.schema().clone().to_dfschema()?,
         )?;
+        let column_idx = exec.schema().index_of("Super Name")?;
+        let column: Arc<dyn PhysicalExpr> = Arc::new(Column::new("Super Name", column_idx));
+        let dynamic_filter: Arc<dyn PhysicalExpr> = Arc::new(DynamicFilterPhysicalExpr::new(
+            vec![column],
+            physical_lit(true),
+        ));
 
         let description = exec.gather_filters_for_pushdown(
             FilterPushdownPhase::Pre,
-            vec![filter],
+            vec![static_filter, dynamic_filter],
             session.state().config().options(),
         )?;
 
         let child_filters = description.parent_filters();
         assert_eq!(child_filters.len(), 1);
-        assert_eq!(child_filters[0].len(), 1);
+        assert_eq!(child_filters[0].len(), 2);
         assert!(matches!(child_filters[0][0].discriminant, PushedDown::No));
+        assert!(matches!(child_filters[0][1].discriminant, PushedDown::No));
 
         Ok(())
     }

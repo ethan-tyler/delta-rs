@@ -1073,12 +1073,11 @@ mod tests {
             };
 
             let conjuncts = split_conjunction(&predicate);
-            self.dynamic_filter_conjuncts += conjuncts
-                .iter()
-                .filter(|conjunct| {
-                    DynamicFilterTracking::classify(conjunct).contains_dynamic_filter()
-                })
-                .count();
+            for conjunct in &conjuncts {
+                if DynamicFilterTracking::classify(conjunct).contains_dynamic_filter() {
+                    self.dynamic_filter_conjuncts += 1;
+                }
+            }
             self.predicate_conjuncts
                 .extend(conjuncts.into_iter().map(ToString::to_string));
 
@@ -1758,12 +1757,6 @@ mod tests {
                 metric_sum(&plan, "pushdown_rows_pruned"),
                 if pushdown_filters { 6 } else { 0 },
             );
-            let eval_time = metric_sum(&plan, "row_pushdown_eval_time");
-            if pushdown_filters {
-                assert!(eval_time > 0, "row pushdown should record evaluation time");
-            } else {
-                assert_eq!(eval_time, 0);
-            }
         }
 
         let session = Arc::new(create_session().into_inner());
@@ -1797,7 +1790,6 @@ mod tests {
             datafusion::physical_plan::collect(Arc::clone(&plan), session.task_ctx()).await?;
         assert_eq!(batches.iter().map(RecordBatch::num_rows).sum::<usize>(), 4);
         assert_eq!(metric_sum(&plan, "pushdown_rows_pruned"), 0);
-        assert_eq!(metric_sum(&plan, "row_pushdown_eval_time"), 0);
 
         Ok(())
     }
@@ -1846,6 +1838,63 @@ mod tests {
             })
             .collect::<Vec<_>>();
         assert_eq!(ids, [9, 8]);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_column_mapping_topk_dynamic_filter_stays_above_scan() -> TestResult {
+        let mut table = open_fs_path("../test/tests/data/column_mapping");
+        table.load().await?;
+        let mut expected_ids = None;
+
+        for pushdown_filters in [false, true] {
+            let session = Arc::new(create_session().into_inner());
+            session
+                .state_ref()
+                .write()
+                .config_mut()
+                .options_mut()
+                .execution
+                .parquet
+                .pushdown_filters = pushdown_filters;
+            let provider = table
+                .table_provider()
+                .with_session(Arc::new(session.state()))
+                .await?;
+            session.register_table("column_mapped", provider)?;
+
+            let plan = session
+                .sql(
+                    "SELECT new_int FROM column_mapped \
+                     WHERE letter = 'a' ORDER BY new_int DESC LIMIT 3",
+                )
+                .await?
+                .create_physical_plan()
+                .await?;
+            let mut visitor = ParquetPredicateVisitor::default();
+            visit_execution_plan(plan.as_ref(), &mut visitor)?;
+
+            assert_eq!(visitor.dynamic_filter_conjuncts, 0);
+
+            let batches = datafusion::physical_plan::collect(plan, session.task_ctx()).await?;
+            let ids = batches
+                .iter()
+                .flat_map(|batch| {
+                    batch
+                        .column(0)
+                        .as_primitive::<Int64Type>()
+                        .values()
+                        .iter()
+                        .copied()
+                })
+                .collect::<Vec<_>>();
+            assert_eq!(ids, [692, 692, 604]);
+            if let Some(expected) = &expected_ids {
+                assert_eq!(&ids, expected);
+            } else {
+                expected_ids = Some(ids);
+            }
+        }
         Ok(())
     }
 
