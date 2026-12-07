@@ -962,6 +962,11 @@ mod tests {
             .await;
         let (rest, update) = rest_clients(&server);
         let initial: LoadTableResponse = serde_json::from_value(load_table_response(1)).unwrap();
+        let now = Instant::now();
+        let Some(expired_at) = now.checked_sub(INITIAL_RESPONSE_TTL + Duration::from_secs(1))
+        else {
+            return;
+        };
         let coordinator = Arc::new(
             UnityCommitCoordinator::new(
                 rest,
@@ -972,12 +977,7 @@ mod tests {
                 TABLE_UUID,
                 store(),
             )
-            .with_initial_response_at(
-                initial,
-                Instant::now()
-                    .checked_sub(INITIAL_RESPONSE_TTL + Duration::from_secs(1))
-                    .unwrap(),
-            ),
+            .with_initial_response_at(initial, expired_at),
         );
         let url = Url::parse("memory:///cat.schema.table").unwrap();
         let config = LogStoreConfig::new(&url, StorageConfig::default());

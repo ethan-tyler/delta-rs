@@ -10,20 +10,17 @@ compile_error!(
 use dashmap::DashMap;
 use deltalake_core::logstore::{
     LogStore, LogStoreFactory, StorageConfig, default_logstore, logstore_factories,
-    object_store::RetryConfig,
+    object_store::{ObjectStore, RetryConfig},
 };
 use futures::TryFutureExt as _;
 use reqwest::header::{AUTHORIZATION, HeaderMap, HeaderValue, InvalidHeaderValue};
 use reqwest::{StatusCode, Url};
-use std::cmp::Reverse;
-use std::collections::{BinaryHeap, HashMap};
+use std::collections::HashMap;
 use std::fmt::Debug;
 use std::future::Future;
 use std::str::FromStr;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
 use std::sync::{Arc, LazyLock, Mutex, Weak};
-use std::thread;
 use std::time::Instant;
 use tracing::{Instrument, debug_span, instrument};
 use typed_builder::TypedBuilder;
@@ -1170,94 +1167,153 @@ impl UnityCatalog {
     }
 }
 
-#[derive(Clone, Debug, Eq, Hash, PartialEq)]
-struct HandoffKey {
-    construction_id: u64,
+#[derive(Clone, Debug, Eq, PartialEq)]
+struct HandoffIdentity {
     catalog: String,
     schema: String,
     table: String,
-    table_uuid: String,
 }
 
-impl HandoffKey {
-    fn new(construction_id: u64, managed: &ManagedTable) -> Self {
+impl HandoffIdentity {
+    fn new(managed: &ManagedTable) -> Self {
         Self {
-            construction_id,
             catalog: managed.catalog.clone(),
             schema: managed.schema.clone(),
             table: managed.table.clone(),
-            table_uuid: managed.loaded.metadata.table_uuid.clone(),
         }
     }
 
-    fn matches(
-        &self,
+    fn matches(&self, catalog: &str, schema: &str, table: &str) -> bool {
+        self.catalog == catalog && self.schema == schema && self.table == table
+    }
+}
+
+struct ManagedTableHandoff<T> {
+    identity: HandoffIdentity,
+    root_store: Weak<dyn ObjectStore>,
+    loaded_at: Instant,
+    value: T,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum HandoffDiscardReason {
+    Capacity,
+    DroppedStore,
+    Expired,
+    Replaced,
+}
+
+type DiscardedHandoff<T> = (u64, HandoffDiscardReason, ManagedTableHandoff<T>);
+type HandoffTake<T> = (
+    Option<(u64, ManagedTableHandoff<T>)>,
+    Vec<DiscardedHandoff<T>>,
+);
+
+struct HandoffRegistry<T> {
+    entries: HashMap<u64, ManagedTableHandoff<T>>,
+}
+
+impl<T> Default for HandoffRegistry<T> {
+    fn default() -> Self {
+        Self {
+            entries: HashMap::new(),
+        }
+    }
+}
+
+impl<T> HandoffRegistry<T> {
+    fn prune(&mut self, now: Instant) -> Vec<DiscardedHandoff<T>> {
+        let stale = self
+            .entries
+            .iter()
+            .filter_map(|(construction_id, handoff)| {
+                let reason = if handoff.root_store.strong_count() == 0 {
+                    Some(HandoffDiscardReason::DroppedStore)
+                } else if now.saturating_duration_since(handoff.loaded_at) > INITIAL_RESPONSE_TTL {
+                    Some(HandoffDiscardReason::Expired)
+                } else {
+                    None
+                }?;
+                Some((*construction_id, reason))
+            })
+            .collect::<Vec<_>>();
+        stale
+            .into_iter()
+            .filter_map(|(construction_id, reason)| {
+                self.entries
+                    .remove(&construction_id)
+                    .map(|handoff| (construction_id, reason, handoff))
+            })
+            .collect()
+    }
+
+    fn insert(
+        &mut self,
         construction_id: u64,
-        catalog: &str,
-        schema: &str,
-        table: &str,
-        table_uuid: Option<&str>,
-    ) -> bool {
-        self.construction_id == construction_id
-            && self.catalog == catalog
-            && self.schema == schema
-            && self.table == table
-            && table_uuid.is_none_or(|table_uuid| self.table_uuid == table_uuid)
+        handoff: ManagedTableHandoff<T>,
+        now: Instant,
+    ) -> Vec<DiscardedHandoff<T>> {
+        let mut discarded = self.prune(now);
+        if now.saturating_duration_since(handoff.loaded_at) > INITIAL_RESPONSE_TTL {
+            discarded.push((construction_id, HandoffDiscardReason::Expired, handoff));
+            return discarded;
+        }
+        while self.entries.len() >= MAX_MANAGED_TABLE_HANDOFFS {
+            let Some(oldest) = self
+                .entries
+                .iter()
+                .min_by_key(|(_, handoff)| handoff.loaded_at)
+                .map(|(construction_id, _)| *construction_id)
+            else {
+                break;
+            };
+            if let Some(handoff) = self.entries.remove(&oldest) {
+                discarded.push((oldest, HandoffDiscardReason::Capacity, handoff));
+            }
+        }
+        if let Some(replaced) = self.entries.insert(construction_id, handoff) {
+            discarded.push((construction_id, HandoffDiscardReason::Replaced, replaced));
+        }
+        discarded
+    }
+
+    fn take_for_root(&mut self, root_store: &ObjectStoreRef, now: Instant) -> HandoffTake<T> {
+        let discarded = self.prune(now);
+        let root_store = Arc::downgrade(root_store);
+        let candidate = self
+            .entries
+            .iter()
+            .find(|(_, handoff)| handoff.root_store.ptr_eq(&root_store))
+            .map(|(construction_id, _)| *construction_id)
+            .and_then(|construction_id| {
+                self.entries
+                    .remove(&construction_id)
+                    .map(|handoff| (construction_id, handoff))
+            });
+        (candidate, discarded)
+    }
+
+    #[cfg(test)]
+    fn len(&self) -> usize {
+        self.entries.len()
     }
 }
 
-struct ManagedTableHandoff {
-    key: HandoffKey,
-    root_store: Weak<dyn deltalake_core::logstore::object_store::ObjectStore>,
-    managed: ManagedTable,
-}
-
-const MAX_MANAGED_TABLE_HANDOFFS: usize = 128;
+pub(crate) const MAX_MANAGED_TABLE_HANDOFFS: usize = 128;
 static NEXT_CONSTRUCTION_ID: AtomicU64 = AtomicU64::new(1);
-static MANAGED_TABLE_HANDOFFS: LazyLock<Mutex<HashMap<u64, ManagedTableHandoff>>> =
-    LazyLock::new(|| Mutex::new(HashMap::new()));
-static HANDOFF_EXPIRY_SENDER: LazyLock<Sender<(Instant, u64)>> = LazyLock::new(|| {
-    let (sender, receiver) = mpsc::channel();
-    thread::Builder::new()
-        .name("delta-rs-uc-handoff-expiry".to_string())
-        .spawn(move || expire_handoffs(receiver))
-        .expect("failed to start UC handoff expiry thread");
-    sender
-});
+static MANAGED_TABLE_HANDOFFS: LazyLock<Mutex<HandoffRegistry<ManagedTable>>> =
+    LazyLock::new(|| Mutex::new(HandoffRegistry::default()));
 
-fn expire_handoffs(receiver: Receiver<(Instant, u64)>) {
-    let mut scheduled = BinaryHeap::new();
-    loop {
-        let Some(Reverse((deadline, _))) = scheduled.peek().copied() else {
-            let Ok(expiry) = receiver.recv() else {
-                return;
-            };
-            scheduled.push(Reverse(expiry));
-            continue;
-        };
-
-        let wait = deadline.saturating_duration_since(Instant::now());
-        if wait.is_zero() {
-            let Some(Reverse((_, construction_id))) = scheduled.pop() else {
-                continue;
-            };
-            let mut handoffs = MANAGED_TABLE_HANDOFFS
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            if handoffs.get(&construction_id).is_some_and(|handoff| {
-                Instant::now().saturating_duration_since(handoff.managed.loaded_at)
-                    >= INITIAL_RESPONSE_TTL
-            }) {
-                handoffs.remove(&construction_id);
-            }
-            continue;
-        }
-
-        match receiver.recv_timeout(wait) {
-            Ok(expiry) => scheduled.push(Reverse(expiry)),
-            Err(RecvTimeoutError::Timeout) => {}
-            Err(RecvTimeoutError::Disconnected) => return,
-        }
+fn drop_discarded_handoffs(discarded: Vec<DiscardedHandoff<ManagedTable>>) {
+    for (construction_id, reason, handoff) in discarded {
+        tracing::debug!(
+            construction_id,
+            ?reason,
+            catalog = handoff.identity.catalog,
+            schema = handoff.identity.schema,
+            table = handoff.identity.table,
+            "discarding catalog-managed open handoff"
+        );
     }
 }
 
@@ -1272,48 +1328,25 @@ impl UnityCatalogFactory {
             .map_err(UnityCatalogError::from)?)
     }
 
-    fn retain_fresh_handoffs(handoffs: &mut HashMap<u64, ManagedTableHandoff>) {
-        let now = Instant::now();
-        handoffs.retain(|_, handoff| {
-            handoff.root_store.strong_count() > 0
-                && now.saturating_duration_since(handoff.managed.loaded_at) <= INITIAL_RESPONSE_TTL
-        });
-    }
-
     fn insert_handoff(&self, root_store: &ObjectStoreRef, managed: ManagedTable) {
-        if Instant::now().saturating_duration_since(managed.loaded_at) > INITIAL_RESPONSE_TTL {
-            return;
-        }
         let construction_id = NEXT_CONSTRUCTION_ID
             .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |id| id.checked_add(1))
             .expect("UC handoff construction ID space exhausted");
-        let expires_at = managed
-            .loaded_at
-            .checked_add(INITIAL_RESPONSE_TTL)
-            .unwrap_or(managed.loaded_at);
-        let key = HandoffKey::new(construction_id, &managed);
+        let identity = HandoffIdentity::new(&managed);
+        let loaded_at = managed.loaded_at;
         let handoff = ManagedTableHandoff {
-            key,
+            identity,
             root_store: Arc::downgrade(root_store),
-            managed,
+            loaded_at,
+            value: managed,
         };
-        let mut handoffs = MANAGED_TABLE_HANDOFFS
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        Self::retain_fresh_handoffs(&mut handoffs);
-        while handoffs.len() >= MAX_MANAGED_TABLE_HANDOFFS {
-            let Some(oldest) = handoffs
-                .iter()
-                .min_by_key(|(_, handoff)| handoff.managed.loaded_at)
-                .map(|(construction_id, _)| *construction_id)
-            else {
-                break;
-            };
-            handoffs.remove(&oldest);
-        }
-        handoffs.insert(construction_id, handoff);
-        drop(handoffs);
-        let _ = HANDOFF_EXPIRY_SENDER.send((expires_at, construction_id));
+        let discarded = {
+            let mut handoffs = MANAGED_TABLE_HANDOFFS
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            handoffs.insert(construction_id, handoff, Instant::now())
+        };
+        drop_discarded_handoffs(discarded);
     }
 
     /// Consume the handoff for this construction. `root_store` must be the exact root returned by
@@ -1321,25 +1354,37 @@ impl UnityCatalogFactory {
     /// different identity. The entry is removed before its table identity is checked so a failed
     /// open cannot leave a client or token in the handoff map.
     fn take_handoff(&self, root_store: &ObjectStoreRef, location: &Url) -> Option<ManagedTable> {
-        let root_store = Arc::downgrade(root_store);
-        let (construction_id, handoff) = {
+        let (candidate, discarded) = {
             let mut handoffs = MANAGED_TABLE_HANDOFFS
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            Self::retain_fresh_handoffs(&mut handoffs);
-            let construction_id = handoffs
-                .iter()
-                .find(|(_, handoff)| handoff.root_store.ptr_eq(&root_store))
-                .map(|(construction_id, _)| *construction_id)?;
-            (construction_id, handoffs.remove(&construction_id)?)
+            handoffs.take_for_root(root_store, Instant::now())
         };
+        drop_discarded_handoffs(discarded);
+        let (construction_id, handoff) = candidate?;
 
-        let (catalog, schema, table) = parse_uc_identity(location)?;
-        let table_uuid = handoff.managed.loaded.metadata.table_uuid.as_str();
-        handoff
-            .key
-            .matches(construction_id, &catalog, &schema, &table, Some(table_uuid))
-            .then_some(handoff.managed)
+        let Some((catalog, schema, table)) = parse_uc_identity(location) else {
+            tracing::debug!(
+                construction_id,
+                location = %location,
+                "discarding catalog-managed open handoff for invalid table identity"
+            );
+            return None;
+        };
+        if !handoff.identity.matches(&catalog, &schema, &table) {
+            tracing::debug!(
+                construction_id,
+                expected_catalog = handoff.identity.catalog,
+                expected_schema = handoff.identity.schema,
+                expected_table = handoff.identity.table,
+                actual_catalog = catalog,
+                actual_schema = schema,
+                actual_table = table,
+                "discarding mismatched catalog-managed open handoff"
+            );
+            return None;
+        }
+        Some(handoff.value)
     }
 }
 
@@ -1443,6 +1488,9 @@ fn build_object_store(
 }
 
 impl LogStoreFactory for UnityCatalogFactory {
+    /// `root_store` must be the exact root `Arc` returned by this crate's `parse_url_opts`, or an
+    /// `Arc` clone of it. Passing a prefixed or independently wrapped store cannot consume the
+    /// construction's one-shot handoff and falls back to a fresh catalog query.
     fn with_options(
         &self,
         prefixed_store: ObjectStoreRef,
@@ -1637,12 +1685,17 @@ impl std::fmt::Debug for UnityCatalog {
 
 #[cfg(test)]
 mod tests {
+    use crate::catalog_managed::INITIAL_RESPONSE_TTL;
     use crate::client::token::TemporaryToken;
     use crate::credential::TokenCredential;
-    use crate::{UnityCatalogBuilder, UnityCatalogFactory, register_handlers};
+    use crate::{
+        HandoffDiscardReason, HandoffIdentity, HandoffRegistry, MAX_MANAGED_TABLE_HANDOFFS,
+        ManagedTableHandoff, UnityCatalogBuilder, UnityCatalogFactory, register_handlers,
+    };
     use bytes::Bytes;
     use deltalake_core::logstore::{
-        CommitOrBytes, LogStoreFactory, ObjectStoreFactory, StorageConfig,
+        CommitOrBytes, LogStoreFactory, ObjectStoreFactory, ObjectStoreRef, StorageConfig,
+        object_store::memory::InMemory,
     };
     use deltalake_core::{DeltaTableBuilder, open_table_with_storage_options};
     use deltalake_test::utils::TestTables;
@@ -1653,7 +1706,7 @@ mod tests {
     use std::ffi::OsString;
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::{Arc, Mutex, OnceLock};
-    use std::time::Duration;
+    use std::time::{Duration, Instant};
 
     // Tests that read or modify UNITY_CREDENTIAL_OPERATION must hold this lock:
     // test_env_with_storage_options_override,
@@ -1662,6 +1715,127 @@ mod tests {
     fn credential_operation_env_lock() -> &'static tokio::sync::Mutex<()> {
         static LOCK: OnceLock<tokio::sync::Mutex<()>> = OnceLock::new();
         LOCK.get_or_init(|| tokio::sync::Mutex::new(()))
+    }
+
+    fn fake_handoff<T>(
+        root_store: &ObjectStoreRef,
+        loaded_at: Instant,
+        table: &str,
+        value: T,
+    ) -> ManagedTableHandoff<T> {
+        ManagedTableHandoff {
+            identity: HandoffIdentity {
+                catalog: "catalog".to_string(),
+                schema: "schema".to_string(),
+                table: table.to_string(),
+            },
+            root_store: Arc::downgrade(root_store),
+            loaded_at,
+            value,
+        }
+    }
+
+    #[test]
+    fn handoff_registry_evicts_at_capacity() {
+        let now = Instant::now();
+        let mut registry = HandoffRegistry::default();
+        let mut roots = Vec::with_capacity(MAX_MANAGED_TABLE_HANDOFFS + 1);
+        let mut discarded = Vec::new();
+        for construction_id in 0..=MAX_MANAGED_TABLE_HANDOFFS as u64 {
+            let root: ObjectStoreRef = Arc::new(InMemory::new());
+            discarded.extend(registry.insert(
+                construction_id,
+                fake_handoff(&root, now, "table", ()),
+                now,
+            ));
+            roots.push(root);
+        }
+
+        assert_eq!(registry.len(), MAX_MANAGED_TABLE_HANDOFFS);
+        assert_eq!(discarded.len(), 1);
+        assert_eq!(discarded[0].1, HandoffDiscardReason::Capacity);
+    }
+
+    #[test]
+    fn handoff_registry_prunes_a_dropped_store() {
+        let now = Instant::now();
+        let mut registry = HandoffRegistry::default();
+        let root: ObjectStoreRef = Arc::new(InMemory::new());
+        assert!(
+            registry
+                .insert(1, fake_handoff(&root, now, "table", ()), now)
+                .is_empty()
+        );
+        drop(root);
+
+        let discarded = registry.prune(now);
+        assert_eq!(registry.len(), 0);
+        assert_eq!(discarded.len(), 1);
+        assert_eq!(discarded[0].1, HandoffDiscardReason::DroppedStore);
+    }
+
+    #[test]
+    fn handoff_registry_prunes_an_expired_entry() {
+        let now = Instant::now();
+        let Some(loaded_at) = now.checked_sub(INITIAL_RESPONSE_TTL + Duration::from_secs(1)) else {
+            return;
+        };
+        let mut registry = HandoffRegistry::default();
+        let root: ObjectStoreRef = Arc::new(InMemory::new());
+        assert!(
+            registry
+                .insert(1, fake_handoff(&root, loaded_at, "table", ()), loaded_at)
+                .is_empty()
+        );
+
+        let discarded = registry.prune(now);
+        assert_eq!(registry.len(), 0);
+        assert_eq!(discarded.len(), 1);
+        assert_eq!(discarded[0].1, HandoffDiscardReason::Expired);
+    }
+
+    #[test]
+    fn failed_open_is_pruned_by_the_next_insert() {
+        struct DropSpy(Arc<AtomicUsize>);
+
+        impl Drop for DropSpy {
+            fn drop(&mut self) {
+                self.0.fetch_add(1, Ordering::SeqCst);
+            }
+        }
+
+        let now = Instant::now();
+        let dropped = Arc::new(AtomicUsize::new(0));
+        let mut registry = HandoffRegistry::default();
+        let failed_root: ObjectStoreRef = Arc::new(InMemory::new());
+        assert!(
+            registry
+                .insert(
+                    1,
+                    fake_handoff(&failed_root, now, "failed", DropSpy(Arc::clone(&dropped))),
+                    now,
+                )
+                .is_empty()
+        );
+        drop(failed_root);
+
+        let next_root: ObjectStoreRef = Arc::new(InMemory::new());
+        let discarded = registry.insert(
+            2,
+            fake_handoff(
+                &next_root,
+                now,
+                "next",
+                DropSpy(Arc::new(AtomicUsize::new(0))),
+            ),
+            now,
+        );
+        assert_eq!(registry.len(), 1);
+        assert_eq!(discarded.len(), 1);
+        assert_eq!(discarded[0].1, HandoffDiscardReason::DroppedStore);
+        assert_eq!(dropped.load(Ordering::SeqCst), 0);
+        drop(discarded);
+        assert_eq!(dropped.load(Ordering::SeqCst), 1);
     }
 
     struct EnvVarRestoreGuard {
