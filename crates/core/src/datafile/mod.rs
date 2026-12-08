@@ -18,6 +18,7 @@ use crate::kernel::Add;
 
 pub mod properties;
 pub mod reader;
+pub(crate) mod rebase;
 pub mod writer;
 
 #[cfg(feature = "datafusion")]

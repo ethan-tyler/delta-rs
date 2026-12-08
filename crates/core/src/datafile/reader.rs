@@ -19,6 +19,7 @@ use delta_kernel::table_features::ColumnMappingMode;
 use futures::stream::{StreamExt as _, TryStreamExt as _};
 use object_store::ObjectStore;
 use object_store::path::Path;
+use parquet::arrow::arrow_reader::{ArrowReaderMetadata, ArrowReaderOptions};
 use parquet::arrow::async_reader::ParquetRecordBatchStreamBuilder;
 
 use crate::logstore::parquet_reader::ParquetObjectReader;
@@ -26,7 +27,7 @@ use crate::logstore::parquet_reader::ParquetObjectReader;
 use crate::DeltaTable;
 use crate::errors::{DeltaResult, DeltaTableError};
 
-use super::{BatchStream, DataFileReader, DeltaDataReader, ReadOptions, results_to_stream};
+use super::{BatchStream, DataFileReader, DeltaDataReader, ReadOptions, rebase, results_to_stream};
 
 fn not_yet_implemented(what: &str) -> DeltaTableError {
     DeltaTableError::Generic(format!(
@@ -54,12 +55,22 @@ fn not_supported(feature: &str) -> DeltaTableError {
 #[derive(Debug, Clone)]
 pub struct ParquetFileReader {
     store: Arc<dyn ObjectStore>,
+    enable_spark_legacy_datetime_rebase: bool,
 }
 
 impl ParquetFileReader {
     /// Create a reader over the given object store.
     pub fn new(store: Arc<dyn ObjectStore>) -> Self {
-        Self { store }
+        Self {
+            store,
+            enable_spark_legacy_datetime_rebase: true,
+        }
+    }
+
+    /// Enable or disable Spark LEGACY calendar rebasing for this reader.
+    pub fn with_spark_legacy_datetime_rebase(mut self, enabled: bool) -> Self {
+        self.enable_spark_legacy_datetime_rebase = enabled;
+        self
     }
 
     /// Read a data file, optionally passing its known size so the parquet reader
@@ -69,10 +80,37 @@ impl ParquetFileReader {
         if let Some(size) = size {
             reader = reader.with_file_size(size);
         }
-        let stream = ParquetRecordBatchStreamBuilder::new(reader)
-            .await?
-            .build()?;
-        Ok(results_to_stream(stream))
+        // INT96 defaults to Arrow nanoseconds, whose range excludes Delta's year-1 timestamps.
+        // Load the footer once to derive an otherwise-identical microsecond schema, then reuse the
+        // same metadata in the stream builder with that schema hint.
+        let mut metadata_reader = reader.clone();
+        let metadata =
+            ArrowReaderMetadata::load_async(&mut metadata_reader, ArrowReaderOptions::new())
+                .await?;
+        let read_schema = rebase::arrow_schema_with_int96_micros(metadata.metadata())?;
+        let metadata = ArrowReaderMetadata::try_new(
+            Arc::clone(metadata.metadata()),
+            ArrowReaderOptions::new().with_schema(read_schema),
+        )?;
+        let builder = ParquetRecordBatchStreamBuilder::new_with_metadata(reader, metadata);
+        let spec = if self.enable_spark_legacy_datetime_rebase {
+            rebase::datetime_rebase_mode_without_delta_target(
+                builder.metadata().as_ref(),
+                builder.schema().as_ref(),
+                None,
+            )?
+        } else {
+            None
+        };
+        let stream = builder.build()?;
+        match spec {
+            Some(spec) => Ok(results_to_stream(stream.map(move |batch| {
+                batch
+                    .map_err(DeltaTableError::from)
+                    .and_then(|batch| rebase::rebase_record_batch(batch, &spec))
+            }))),
+            None => Ok(results_to_stream(stream)),
+        }
     }
 }
 
@@ -231,6 +269,13 @@ mod tests {
     use crate::writer::DeltaWriter as _;
     use crate::writer::RecordBatchWriter;
     use crate::writer::test_utils::{get_delta_schema, get_record_batch};
+    use arrow::array::AsArray as _;
+    use object_store::{ObjectStoreExt as _, memory::InMemory};
+    use parquet::{
+        data_type::{Int96, Int96Type},
+        file::{metadata::KeyValue, properties::WriterProperties, writer::SerializedFileWriter},
+        schema::parser::parse_message_type,
+    };
 
     #[tokio::test]
     async fn test_parquet_table_reader_reads_all_files() {
@@ -339,6 +384,57 @@ mod tests {
 
         let total: usize = batches.iter().map(|b| b.num_rows()).sum();
         assert_eq!(total, expected_rows);
+    }
+
+    #[tokio::test]
+    async fn test_parquet_file_reader_rebases_year_one_int96_as_micros() {
+        let schema = Arc::new(parse_message_type("message test { REQUIRED INT96 ts; }").unwrap());
+        let properties = Arc::new(
+            WriterProperties::builder()
+                .set_key_value_metadata(Some(vec![
+                    KeyValue::new("org.apache.spark.version".into(), Some("4.2.0".into())),
+                    KeyValue::new("org.apache.spark.legacyINT96".into(), Some("".into())),
+                    KeyValue::new("org.apache.spark.timeZone".into(), Some("UTC".into())),
+                ]))
+                .build(),
+        );
+        let mut bytes = Vec::new();
+        let mut writer = SerializedFileWriter::new(&mut bytes, schema, properties).unwrap();
+        let mut row_group = writer.next_row_group().unwrap();
+        let mut column = row_group.next_column().unwrap().unwrap();
+        let mut raw_year_one = Int96::new();
+        raw_year_one.set_data(0, 0, (2_440_588_i64 - 719_164) as u32);
+        column
+            .typed::<Int96Type>()
+            .write_batch(&[raw_year_one], None, None)
+            .unwrap();
+        column.close().unwrap();
+        row_group.close().unwrap();
+        writer.close().unwrap();
+
+        let store = Arc::new(InMemory::new());
+        let path = Path::from("legacy-int96.parquet");
+        store.put(&path, bytes.into()).await.unwrap();
+        let stream = ParquetFileReader::new(store.clone())
+            .read_file(path.clone())
+            .await
+            .unwrap();
+        let batches: Vec<_> = stream.try_collect().await.unwrap();
+        let timestamps = batches[0]
+            .column(0)
+            .as_primitive::<arrow_array::types::TimestampMicrosecondType>();
+        assert_eq!(timestamps.value(0), -62_135_596_800_000_000);
+
+        let raw_stream = ParquetFileReader::new(store)
+            .with_spark_legacy_datetime_rebase(false)
+            .read_file(path)
+            .await
+            .unwrap();
+        let raw: Vec<_> = raw_stream.try_collect().await.unwrap();
+        let raw_timestamps = raw[0]
+            .column(0)
+            .as_primitive::<arrow_array::types::TimestampMicrosecondType>();
+        assert_eq!(raw_timestamps.value(0), -62_135_769_600_000_000);
     }
 
     #[tokio::test]
