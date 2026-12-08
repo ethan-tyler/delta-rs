@@ -36,8 +36,7 @@ use crate::{
     DeltaResult, DeltaTableError,
     delta_datafusion::{DeltaScanConfig, engine::to_datafusion_scalar},
     kernel::{
-        LogicalFileView, ReceiverStreamBuilder, Scan, StatsProjection, StructDataExt,
-        parse_stats_column_with_schema,
+        LogicalFileView, Scan, StatsProjection, StructDataExt, parse_stats_column_with_schema,
     },
 };
 
@@ -75,7 +74,7 @@ pin_project! {
 
         file_selection: Option<&'a HashSet<String>>,
 
-        pub(crate) dv_stream: ReceiverStreamBuilder<(Url, Option<Vec<bool>>, Option<u64>, i64)>,
+        dv_loads: Vec<DvLoad>,
 
         #[pin]
         stream: S,
@@ -92,7 +91,7 @@ impl<'a, S> ScanFileStream<'a, S> {
     ) -> Self {
         Self {
             metrics: ReplayStats::new(),
-            dv_stream: ReceiverStreamBuilder::new(100),
+            dv_loads: Vec::new(),
             engine,
             table_root: scan.table_root().clone(),
             kernel_scan: scan.inner().clone(),
@@ -101,6 +100,82 @@ impl<'a, S> ScanFileStream<'a, S> {
             file_selection,
         }
     }
+
+    pub(crate) async fn load_deletion_vectors(
+        &mut self,
+    ) -> DeltaResult<Vec<(Url, Option<Vec<bool>>, Option<u64>, i64)>> {
+        const MAX_CONCURRENT_DV_LOADS: usize = 2;
+
+        let loads = std::mem::take(&mut self.dv_loads);
+        if loads.is_empty() {
+            return Ok(Vec::new());
+        }
+
+        let worker_count = loads.len().min(MAX_CONCURRENT_DV_LOADS);
+        let mut work = (0..worker_count).map(|_| Vec::new()).collect::<Vec<_>>();
+        for (index, load) in loads.into_iter().enumerate() {
+            work[index % worker_count].push(load);
+        }
+
+        // The synchronous storage bridge can delegate I/O to the runtime's blocking pool.
+        // Dedicated workers keep that pool free while outer DV loads wait for storage.
+        let (tx, mut rx) = tokio::sync::mpsc::channel(worker_count);
+        let mut workers = Vec::with_capacity(worker_count);
+        for queue in work {
+            let engine = Arc::clone(&self.engine);
+            let table_root = self.table_root.clone();
+            let tx = tx.clone();
+            let worker = std::thread::Builder::new()
+                .name("deletion-vector-loader".into())
+                .spawn(move || {
+                    for load in queue {
+                        let result = load
+                            .dv_info
+                            .get_selection_vector(engine.as_ref(), &table_root)
+                            .map(|selection| {
+                                (load.file_url, selection, load.num_records, load.cardinality)
+                            })
+                            .map_err(DeltaTableError::from);
+                        if tx.blocking_send(result).is_err() {
+                            break;
+                        }
+                    }
+                })
+                .map_err(|err| {
+                    DeltaTableError::generic(format!(
+                        "failed to start deletion vector loader: {err}"
+                    ))
+                })?;
+            workers.push(worker);
+        }
+        drop(tx);
+
+        let mut loaded = Vec::new();
+        let mut first_error = None;
+        while let Some(result) = rx.recv().await {
+            match result {
+                Ok(result) => loaded.push(result),
+                Err(err) if first_error.is_none() => first_error = Some(err),
+                Err(_) => {}
+            }
+        }
+        for worker in workers {
+            if worker.join().is_err() && first_error.is_none() {
+                first_error = Some(DeltaTableError::generic("deletion vector loader panicked"));
+            }
+        }
+        match first_error {
+            Some(err) => Err(err),
+            None => Ok(loaded),
+        }
+    }
+}
+
+struct DvLoad {
+    file_url: Url,
+    dv_info: DvInfo,
+    num_records: Option<u64>,
+    cardinality: i64,
 }
 
 impl<'a, S> Stream for ScanFileStream<'a, S>
@@ -144,10 +219,9 @@ where
                     )))));
                 }
 
-                // Spawn tasks to read the deletion vectors from disk.
+                // Record deletion vectors for bounded loading after scan metadata replay.
                 for (index, file) in ctx.files.iter().enumerate() {
                     if file.dv_info.has_vector() {
-                        let engine = this.engine.clone();
                         let dv_info = file.dv_info.clone();
                         let file_url = file.meta.location.clone();
                         // Kernel's visitor reads JSON stats. Recover counts from structured stats.
@@ -165,15 +239,12 @@ where
                                 super::super::redact_url_for_error(&file_url)
                             )))));
                         };
-                        let table_root = this.table_root.clone();
-                        let tx = this.dv_stream.tx();
-
-                        let load_dv = move || {
-                            let dv = dv_info.get_selection_vector(engine.as_ref(), &table_root)?;
-                            let _ = tx.blocking_send(Ok((file_url, dv, num_records, cardinality)));
-                            Ok(())
-                        };
-                        this.dv_stream.spawn_blocking(load_dv);
+                        this.dv_loads.push(DvLoad {
+                            file_url,
+                            dv_info,
+                            num_records,
+                            cardinality,
+                        });
                     }
                 }
 
