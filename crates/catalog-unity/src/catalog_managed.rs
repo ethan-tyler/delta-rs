@@ -68,7 +68,7 @@ pub struct UnityCommitCoordinator {
     last_published_version: AtomicI64,
 }
 
-pub(crate) const INITIAL_RESPONSE_TTL: Duration = Duration::from_secs(30);
+pub(crate) const INITIAL_RESPONSE_TTL: Duration = Duration::from_secs(10);
 
 #[derive(Debug)]
 struct InitialCommitList {
@@ -974,7 +974,9 @@ mod tests {
             )
             .with_initial_response_at(
                 initial,
-                Instant::now() - INITIAL_RESPONSE_TTL - Duration::from_secs(1),
+                Instant::now()
+                    .checked_sub(INITIAL_RESPONSE_TTL + Duration::from_secs(1))
+                    .unwrap(),
             ),
         );
         let url = Url::parse("memory:///cat.schema.table").unwrap();

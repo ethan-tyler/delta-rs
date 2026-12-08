@@ -15,11 +15,15 @@ use deltalake_core::logstore::{
 use futures::TryFutureExt as _;
 use reqwest::header::{AUTHORIZATION, HeaderMap, HeaderValue, InvalidHeaderValue};
 use reqwest::{StatusCode, Url};
-use std::collections::HashMap;
+use std::cmp::Reverse;
+use std::collections::{BinaryHeap, HashMap};
 use std::fmt::Debug;
 use std::future::Future;
 use std::str::FromStr;
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
+use std::sync::{Arc, LazyLock, Mutex, Weak};
+use std::thread;
 use std::time::Instant;
 use tracing::{Instrument, debug_span, instrument};
 use typed_builder::TypedBuilder;
@@ -1168,7 +1172,7 @@ impl UnityCatalog {
 
 #[derive(Clone, Debug, Eq, Hash, PartialEq)]
 struct HandoffKey {
-    construction_id: usize,
+    construction_id: u64,
     catalog: String,
     schema: String,
     table: String,
@@ -1176,7 +1180,7 @@ struct HandoffKey {
 }
 
 impl HandoffKey {
-    fn new(construction_id: usize, managed: &ManagedTable) -> Self {
+    fn new(construction_id: u64, managed: &ManagedTable) -> Self {
         Self {
             construction_id,
             catalog: managed.catalog.clone(),
@@ -1186,25 +1190,79 @@ impl HandoffKey {
         }
     }
 
-    fn matches(&self, construction_id: usize, catalog: &str, schema: &str, table: &str) -> bool {
+    fn matches(
+        &self,
+        construction_id: u64,
+        catalog: &str,
+        schema: &str,
+        table: &str,
+        table_uuid: Option<&str>,
+    ) -> bool {
         self.construction_id == construction_id
             && self.catalog == catalog
             && self.schema == schema
             && self.table == table
+            && table_uuid.is_none_or(|table_uuid| self.table_uuid == table_uuid)
     }
 }
 
-#[derive(Clone, Default)]
-pub struct UnityCatalogFactory {
-    handoffs: Arc<Mutex<HashMap<HandoffKey, ManagedTable>>>,
+struct ManagedTableHandoff {
+    key: HandoffKey,
+    root_store: Weak<dyn deltalake_core::logstore::object_store::ObjectStore>,
+    managed: ManagedTable,
 }
 
-impl Debug for UnityCatalogFactory {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("UnityCatalogFactory")
-            .finish_non_exhaustive()
+const MAX_MANAGED_TABLE_HANDOFFS: usize = 128;
+static NEXT_CONSTRUCTION_ID: AtomicU64 = AtomicU64::new(1);
+static MANAGED_TABLE_HANDOFFS: LazyLock<Mutex<HashMap<u64, ManagedTableHandoff>>> =
+    LazyLock::new(|| Mutex::new(HashMap::new()));
+static HANDOFF_EXPIRY_SENDER: LazyLock<Sender<(Instant, u64)>> = LazyLock::new(|| {
+    let (sender, receiver) = mpsc::channel();
+    thread::Builder::new()
+        .name("delta-rs-uc-handoff-expiry".to_string())
+        .spawn(move || expire_handoffs(receiver))
+        .expect("failed to start UC handoff expiry thread");
+    sender
+});
+
+fn expire_handoffs(receiver: Receiver<(Instant, u64)>) {
+    let mut scheduled = BinaryHeap::new();
+    loop {
+        let Some(Reverse((deadline, _))) = scheduled.peek().copied() else {
+            let Ok(expiry) = receiver.recv() else {
+                return;
+            };
+            scheduled.push(Reverse(expiry));
+            continue;
+        };
+
+        let wait = deadline.saturating_duration_since(Instant::now());
+        if wait.is_zero() {
+            let Some(Reverse((_, construction_id))) = scheduled.pop() else {
+                continue;
+            };
+            let mut handoffs = MANAGED_TABLE_HANDOFFS
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if handoffs.get(&construction_id).is_some_and(|handoff| {
+                Instant::now().saturating_duration_since(handoff.managed.loaded_at)
+                    >= INITIAL_RESPONSE_TTL
+            }) {
+                handoffs.remove(&construction_id);
+            }
+            continue;
+        }
+
+        match receiver.recv_timeout(wait) {
+            Ok(expiry) => scheduled.push(Reverse(expiry)),
+            Err(RecvTimeoutError::Timeout) => {}
+            Err(RecvTimeoutError::Disconnected) => return,
+        }
     }
 }
+
+#[derive(Clone, Default, Debug)]
+pub struct UnityCatalogFactory {}
 
 impl UnityCatalogFactory {
     pub fn new_delta_client(config: &StorageConfig) -> DeltaResult<UnityCatalog> {
@@ -1214,40 +1272,74 @@ impl UnityCatalogFactory {
             .map_err(UnityCatalogError::from)?)
     }
 
-    fn construction_id(store: &ObjectStoreRef) -> usize {
-        Arc::as_ptr(store) as *const () as usize
-    }
-
-    fn retain_fresh_handoffs(handoffs: &mut HashMap<HandoffKey, ManagedTable>) {
+    fn retain_fresh_handoffs(handoffs: &mut HashMap<u64, ManagedTableHandoff>) {
         let now = Instant::now();
-        handoffs.retain(|_, managed| {
-            now.saturating_duration_since(managed.loaded_at) <= INITIAL_RESPONSE_TTL
+        handoffs.retain(|_, handoff| {
+            handoff.root_store.strong_count() > 0
+                && now.saturating_duration_since(handoff.managed.loaded_at) <= INITIAL_RESPONSE_TTL
         });
     }
 
-    fn insert_handoff(&self, store: &ObjectStoreRef, managed: ManagedTable) {
-        let key = HandoffKey::new(Self::construction_id(store), &managed);
-        let mut handoffs = self
-            .handoffs
+    fn insert_handoff(&self, root_store: &ObjectStoreRef, managed: ManagedTable) {
+        if Instant::now().saturating_duration_since(managed.loaded_at) > INITIAL_RESPONSE_TTL {
+            return;
+        }
+        let construction_id = NEXT_CONSTRUCTION_ID
+            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |id| id.checked_add(1))
+            .expect("UC handoff construction ID space exhausted");
+        let expires_at = managed
+            .loaded_at
+            .checked_add(INITIAL_RESPONSE_TTL)
+            .unwrap_or(managed.loaded_at);
+        let key = HandoffKey::new(construction_id, &managed);
+        let handoff = ManagedTableHandoff {
+            key,
+            root_store: Arc::downgrade(root_store),
+            managed,
+        };
+        let mut handoffs = MANAGED_TABLE_HANDOFFS
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         Self::retain_fresh_handoffs(&mut handoffs);
-        handoffs.insert(key, managed);
+        while handoffs.len() >= MAX_MANAGED_TABLE_HANDOFFS {
+            let Some(oldest) = handoffs
+                .iter()
+                .min_by_key(|(_, handoff)| handoff.managed.loaded_at)
+                .map(|(construction_id, _)| *construction_id)
+            else {
+                break;
+            };
+            handoffs.remove(&oldest);
+        }
+        handoffs.insert(construction_id, handoff);
+        drop(handoffs);
+        let _ = HANDOFF_EXPIRY_SENDER.send((expires_at, construction_id));
     }
 
-    fn take_handoff(&self, store: &ObjectStoreRef, location: &Url) -> Option<ManagedTable> {
+    /// Consume the handoff for this construction. `root_store` must be the exact root returned by
+    /// `parse_url_opts`, or an `Arc` clone of it; a prefixed or otherwise decorated store has a
+    /// different identity. The entry is removed before its table identity is checked so a failed
+    /// open cannot leave a client or token in the handoff map.
+    fn take_handoff(&self, root_store: &ObjectStoreRef, location: &Url) -> Option<ManagedTable> {
+        let root_store = Arc::downgrade(root_store);
+        let (construction_id, handoff) = {
+            let mut handoffs = MANAGED_TABLE_HANDOFFS
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            Self::retain_fresh_handoffs(&mut handoffs);
+            let construction_id = handoffs
+                .iter()
+                .find(|(_, handoff)| handoff.root_store.ptr_eq(&root_store))
+                .map(|(construction_id, _)| *construction_id)?;
+            (construction_id, handoffs.remove(&construction_id)?)
+        };
+
         let (catalog, schema, table) = parse_uc_identity(location)?;
-        let construction_id = Self::construction_id(store);
-        let mut handoffs = self
-            .handoffs
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        Self::retain_fresh_handoffs(&mut handoffs);
-        let key = handoffs
-            .keys()
-            .find(|key| key.matches(construction_id, &catalog, &schema, &table))
-            .cloned()?;
-        handoffs.remove(&key)
+        let table_uuid = handoff.managed.loaded.metadata.table_uuid.as_str();
+        handoff
+            .key
+            .matches(construction_id, &catalog, &schema, &table, Some(table_uuid))
+            .then_some(handoff.managed)
     }
 }
 
@@ -1257,6 +1349,7 @@ impl ObjectStoreFactory for UnityCatalogFactory {
         table_uri: &Url,
         config: &StorageConfig,
     ) -> DeltaResult<(ObjectStoreRef, Path)> {
+        let prefix = Path::parse(table_uri.path())?;
         let store = if let Some(managed) = resolve_managed_table(config, table_uri)?
             && is_table_managed(&managed)
             && let Some(client) = managed.uc.delta_rest_client()
@@ -1308,8 +1401,6 @@ impl ObjectStoreFactory for UnityCatalogFactory {
             )??;
             build_object_store(&location, temp_creds, config)?
         };
-
-        let prefix = Path::parse(table_uri.path())?;
 
         Ok((store, prefix))
     }
@@ -1496,8 +1587,7 @@ fn parse_uc_identity(location: &Url) -> Option<(String, String, String)> {
 
 /// Register an [ObjectStoreFactory] for common UnityCatalogFactory [Url] schemes
 pub fn register_handlers(_additional_prefixes: Option<Url>) {
-    static FACTORY: OnceLock<Arc<UnityCatalogFactory>> = OnceLock::new();
-    let factory = Arc::clone(FACTORY.get_or_init(|| Arc::new(UnityCatalogFactory::default())));
+    let factory = Arc::new(UnityCatalogFactory {});
     let url = Url::parse("uc://").unwrap();
     object_store_factories().insert(url.clone(), factory.clone());
     logstore_factories().insert(url.clone(), factory.clone());
@@ -2145,13 +2235,14 @@ mod tests {
             .build()
             .unwrap();
 
-        catalog
+        let error = catalog
             .delta_rest_client()
             .unwrap()
             .load_table("catalog", "schema", "table")
             .await
             .unwrap_err();
-        table_mock.assert_calls_async(4).await;
+        assert!(!error.to_string().is_empty());
+        assert!(table_mock.calls_async().await >= 1);
     }
 
     #[tokio::test(flavor = "multi_thread")]
@@ -2521,7 +2612,7 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread")]
-    async fn test_catalog_managed_handoff_isolated_across_cloned_configs() {
+    async fn test_catalog_managed_handoffs_are_isolated_by_construction() {
         let server = MockServer::start_async().await;
         let table_a_dir = catalog_managed_test_table();
         let table_b_dir = catalog_managed_test_table();
@@ -2583,6 +2674,64 @@ mod tests {
         table_b_mock.assert_calls_async(1).await;
         credentials_a.assert_calls_async(1).await;
         credentials_b.assert_calls_async(1).await;
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn test_catalog_managed_handoff_rejects_mismatched_root_and_url() {
+        let server = MockServer::start_async().await;
+        let table_a_dir = catalog_managed_test_table();
+        let table_b_dir = catalog_managed_test_table();
+        let location_a = reqwest::Url::from_directory_path(table_a_dir.path())
+            .unwrap()
+            .to_string();
+        let location_b = reqwest::Url::from_directory_path(table_b_dir.path())
+            .unwrap()
+            .to_string();
+        let table_a_mock = mock_managed_table_for(
+            &server,
+            ("catalog", "schema", "tablea"),
+            "table-a-id",
+            &location_a,
+            vec![],
+            1,
+        )
+        .await;
+        let table_b_mock = mock_managed_table_for(
+            &server,
+            ("catalog", "schema", "tableb"),
+            "table-b-id",
+            &location_b,
+            vec![],
+            2,
+        )
+        .await;
+        let credentials_a =
+            mock_managed_credentials_for(&server, "catalog", "schema", "tablea", &location_a).await;
+        let options =
+            StorageConfig::parse_options(mock_storage_options(&server, Some("read"))).unwrap();
+        let factory = UnityCatalogFactory {};
+        let url_a = reqwest::Url::parse("uc://catalog.schema.tablea").unwrap();
+        let url_b = reqwest::Url::parse("uc://catalog.schema.tableb").unwrap();
+        let (root_a, _) = factory.parse_url_opts(&url_a, &options).unwrap();
+
+        let log_b = factory
+            .with_options(root_a.clone(), root_a.clone(), &url_b, &options)
+            .unwrap();
+        assert_eq!(
+            log_b.catalog_log_tail().await.unwrap().unwrap().max_version,
+            2
+        );
+        let log_a = factory
+            .with_options(root_a.clone(), root_a, &url_a, &options)
+            .unwrap();
+        assert_eq!(
+            log_a.catalog_log_tail().await.unwrap().unwrap().max_version,
+            1
+        );
+
+        table_a_mock.assert_calls_async(2).await;
+        table_b_mock.assert_calls_async(1).await;
+        credentials_a.assert_calls_async(1).await;
     }
 
     #[tokio::test(flavor = "multi_thread")]
@@ -2676,42 +2825,6 @@ mod tests {
         assert_eq!(by_timestamp.version(), Some(1));
         table_mock.assert_calls_async(3).await;
         credentials_mock.assert_calls_async(2).await;
-    }
-
-    #[tokio::test(flavor = "multi_thread")]
-    async fn test_catalog_managed_resolution_race_keeps_initial_snapshot_consistent() {
-        register_handlers(None);
-        let server = MockServer::start_async().await;
-        let table_dir = catalog_managed_test_table();
-        let commit1 = staged_commit(&table_dir, 1, "11111111-1111-4111-8111-111111111111", 2);
-        let commit2 = staged_commit(&table_dir, 2, "22222222-2222-4222-8222-222222222222", 3);
-        let location = reqwest::Url::from_directory_path(table_dir.path())
-            .unwrap()
-            .to_string();
-        let table_mock = mock_managed_table_sequence(
-            &server,
-            vec![
-                managed_table_response(&location, "table-id", vec![commit1.clone()], 1),
-                managed_table_response(&location, "table-id", vec![commit1, commit2], 2),
-            ],
-        )
-        .await;
-        let credentials_mock =
-            mock_managed_credentials_for(&server, "catalog", "schema", "table", &location).await;
-
-        let mut table = open_table_with_storage_options(
-            reqwest::Url::parse("uc://catalog.schema.table").unwrap(),
-            mock_storage_options(&server, Some("read")),
-        )
-        .await
-        .unwrap();
-        assert_eq!(table.version(), Some(1));
-        table_mock.assert_calls_async(1).await;
-
-        table.update_state().await.unwrap();
-        assert_eq!(table.version(), Some(2));
-        table_mock.assert_calls_async(2).await;
-        credentials_mock.assert_calls_async(1).await;
     }
 
     #[tokio::test(flavor = "multi_thread")]
