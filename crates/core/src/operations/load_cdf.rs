@@ -11,7 +11,7 @@
 //! let df = ctx.read_table(provider).await?;
 
 use crate::DeltaTableError;
-use crate::datafile::ReaderProperties;
+use crate::datafile::{ReaderProperties, rebase};
 use crate::delta_datafusion::{
     DataFusionMixins, DeltaSessionExt, extract_partition_only_predicate,
 };
@@ -29,7 +29,9 @@ use datafusion::common::DFSchema;
 use datafusion::common::ScalarValue;
 use datafusion::datasource::memory::DataSourceExec;
 use datafusion::datasource::physical_plan::parquet::CachedParquetFileReaderFactory;
-use datafusion::datasource::physical_plan::{FileGroup, FileScanConfigBuilder, ParquetSource};
+use datafusion::datasource::physical_plan::{
+    FileGroup, FileScanConfigBuilder, ParquetFileReaderFactory, ParquetSource,
+};
 use datafusion::datasource::table_schema::TableSchema;
 use datafusion::execution::cache::default_cache::DefaultCache;
 use datafusion::logical_expr::Expr;
@@ -39,6 +41,9 @@ use datafusion::physical_plan::ExecutionPlan;
 use datafusion::physical_plan::projection::ProjectionExec;
 use datafusion::physical_plan::union::UnionExec;
 use datafusion_datasource::PartitionedFile;
+use datafusion_physical_expr_adapter::{
+    DefaultPhysicalExprAdapterFactory, PhysicalExprAdapterFactory,
+};
 use delta_kernel::table_features::ColumnMappingMode;
 use object_store::path::Path;
 use std::collections::HashMap;
@@ -72,6 +77,7 @@ pub struct CdfLoadBuilder {
     /// separate `FilterExec` wrapped around the resulting plan.
     filter: Option<Expr>,
     parquet_metadata_cache: Arc<CachedParquetFileReaderFactory>,
+    enable_spark_legacy_datetime_rebase: bool,
 }
 
 impl std::fmt::Debug for CdfLoadBuilder {
@@ -84,6 +90,10 @@ impl std::fmt::Debug for CdfLoadBuilder {
             .field("starting_timestamp", &self.starting_timestamp)
             .field("ending_timestamp", &self.ending_timestamp)
             .field("allow_out_of_range", &self.allow_out_of_range)
+            .field(
+                "enable_spark_legacy_datetime_rebase",
+                &self.enable_spark_legacy_datetime_rebase,
+            )
             .finish()
     }
 }
@@ -105,6 +115,7 @@ impl CdfLoadBuilder {
             allow_out_of_range: false,
             filter: None,
             parquet_metadata_cache,
+            enable_spark_legacy_datetime_rebase: true,
         }
     }
 
@@ -135,6 +146,12 @@ impl CdfLoadBuilder {
     /// Enable ending version or timestamp exceeding the last commit
     pub fn with_allow_out_of_range(mut self) -> Self {
         self.allow_out_of_range = true;
+        self
+    }
+
+    /// Enable or disable Spark LEGACY calendar rebasing for CDF data files.
+    pub fn with_spark_legacy_datetime_rebase(mut self, enabled: bool) -> Self {
+        self.enable_spark_legacy_datetime_rebase = enabled;
         self
     }
 
@@ -519,12 +536,15 @@ impl CdfLoadBuilder {
         &self,
         source: ParquetSource,
         groups: ScalarPartitionMap,
+        adapter_factory: Option<Arc<dyn PhysicalExprAdapterFactory>>,
     ) -> Arc<DataSourceExec> {
-        DataSourceExec::from_data_source(
+        let mut config =
             FileScanConfigBuilder::new(self.log_store.object_store_url(), Arc::new(source))
-                .with_file_groups(groups.into_values().map(FileGroup::from).collect())
-                .build(),
-        )
+                .with_file_groups(groups.into_values().map(FileGroup::from).collect());
+        if let Some(adapter_factory) = adapter_factory {
+            config = config.with_expr_adapter(Some(adapter_factory));
+        }
+        DataSourceExec::from_data_source(config.build())
     }
 
     async fn create_file_groups<F: FileAction>(
@@ -623,6 +643,11 @@ impl CdfLoadBuilder {
         // different schema than standard add file reads
         let cdc_file_schema = create_cdc_schema(schema_fields.clone(), true);
         let add_remove_file_schema = create_cdc_schema(schema_fields, false);
+        let rebase_datetime_columns = self.enable_spark_legacy_datetime_rebase
+            && cdc_file_schema
+                .fields()
+                .iter()
+                .any(|field| rebase::data_type_contains_rebaseable_datetime(field.data_type()));
 
         // Set up the mapping of partition columns to be projected into the final output batch
         // cdc for example has timestamp, version, and any table partitions mapped here.
@@ -651,16 +676,44 @@ impl CdfLoadBuilder {
             .build();
         let parquet_options = ReaderProperties::default().to_table_parquet_options(session);
         let metadata_size_hint = parquet_options.global.metadata_size_hint;
+        let session_timezone = session
+            .config_options()
+            .execution
+            .time_zone
+            .as_ref()
+            .map(ToString::to_string);
+        let cdc_reader: Arc<dyn ParquetFileReaderFactory> = if rebase_datetime_columns {
+            Arc::new(rebase::RebaseAwareParquetFileReaderFactory::new(
+                self.parquet_metadata_cache.clone(),
+                Arc::clone(&cdc_file_schema),
+                session_timezone.clone(),
+                rebase::RebaseFileKey::Location,
+                rebase::RebaseClaim::Adapter,
+            ))
+        } else {
+            self.parquet_metadata_cache.clone()
+        };
+        let add_remove_reader: Arc<dyn ParquetFileReaderFactory> = if rebase_datetime_columns {
+            Arc::new(rebase::RebaseAwareParquetFileReaderFactory::new(
+                self.parquet_metadata_cache.clone(),
+                Arc::clone(&add_remove_file_schema),
+                session_timezone,
+                rebase::RebaseFileKey::Location,
+                rebase::RebaseClaim::Adapter,
+            ))
+        } else {
+            self.parquet_metadata_cache.clone()
+        };
 
         let mut cdc_source = ParquetSource::new(cdc_table_schema)
             .with_table_parquet_options(parquet_options.clone())
-            .with_parquet_file_reader_factory(self.parquet_metadata_cache.clone());
+            .with_parquet_file_reader_factory(cdc_reader);
         let mut add_source = ParquetSource::new(add_table_schema)
             .with_table_parquet_options(parquet_options.clone())
-            .with_parquet_file_reader_factory(self.parquet_metadata_cache.clone());
+            .with_parquet_file_reader_factory(Arc::clone(&add_remove_reader));
         let mut remove_source = ParquetSource::new(remove_table_schema)
             .with_table_parquet_options(parquet_options)
-            .with_parquet_file_reader_factory(self.parquet_metadata_cache.clone());
+            .with_parquet_file_reader_factory(add_remove_reader);
         if let Some(hint) = metadata_size_hint {
             cdc_source = cdc_source.with_metadata_size_hint(hint);
             add_source = add_source.with_metadata_size_hint(hint);
@@ -708,16 +761,36 @@ impl CdfLoadBuilder {
         )
         .await?;
 
-        if let Some(filters) = filters {
-            cdc_source = cdc_source.with_predicate(Arc::clone(filters));
-            add_source = add_source.with_predicate(Arc::clone(filters));
-            remove_source = remove_source.with_predicate(Arc::clone(filters));
+        if let Some(filter) = filters {
+            cdc_source = cdc_source.with_predicate(Arc::clone(filter));
+            add_source = add_source.with_predicate(Arc::clone(filter));
+            remove_source = remove_source.with_predicate(Arc::clone(filter));
         }
-
-        let cdc_scan = self.create_data_source(cdc_source, cdc_file_groups);
-        let add_scan = self.create_data_source(add_source, add_file_groups);
-        let remove_scan = self.create_data_source(remove_source, remove_file_groups);
-        let union_scan = UnionExec::try_new(vec![cdc_scan, add_scan, remove_scan])?;
+        let adapter_factory: Option<Arc<dyn PhysicalExprAdapterFactory>> = rebase_datetime_columns
+            .then(|| {
+                Arc::new(rebase::RebaseAwarePhysicalExprAdapterFactory::new(
+                    Arc::new(DefaultPhysicalExprAdapterFactory),
+                )) as Arc<dyn PhysicalExprAdapterFactory>
+            });
+        let scans = [
+            (cdc_source, cdc_file_groups),
+            (add_source, add_file_groups),
+            (remove_source, remove_file_groups),
+        ]
+        .into_iter()
+        .map(|(source, groups)| {
+            let scan = self.create_data_source(source, groups, adapter_factory.clone())
+                as Arc<dyn ExecutionPlan>;
+            if rebase_datetime_columns {
+                // Directly on each source, below the union: the guard binds the readers its
+                // source creates to the run and checks the source's files when its stream ends.
+                Arc::new(rebase::RebaseCoverageExec::new(scan)) as Arc<dyn ExecutionPlan>
+            } else {
+                scan
+            }
+        })
+        .collect();
+        let union_scan = UnionExec::try_new(scans)?;
 
         // We project the union in the order of the input_schema + cdc cols at the end
         // This is to ensure the DeltaCdfTableProvider uses the correct schema construction.
@@ -753,14 +826,19 @@ pub(crate) mod tests {
     use super::*;
     use std::str::FromStr;
 
-    use arrow_array::{Int32Array, RecordBatch, StringArray};
-    use arrow_schema::Schema;
+    use arrow_array::{Date32Array, Int32Array, RecordBatch, StringArray};
+    use arrow_schema::{DataType, Field, Schema};
     use chrono::NaiveDateTime;
     use datafusion::common::assert_batches_sorted_eq;
     use datafusion::physical_plan::{collect, displayable};
     use datafusion::prelude::SessionContext;
     use delta_kernel::engine::arrow_conversion::TryIntoArrow as _;
     use itertools::Itertools;
+    use parquet::{
+        arrow::ArrowWriter,
+        file::{metadata::KeyValue, properties::WriterProperties},
+    };
+    use serde_json::json;
 
     use crate::delta_datafusion::cdf::scan::DeltaCdfTableProvider;
     use crate::test_utils::TestSchemas;
@@ -768,6 +846,24 @@ pub(crate) mod tests {
     use crate::{DeltaTable, TableProperty};
     use std::path::Path;
     use url::Url;
+
+    /// Whether any Parquet scan in `plan` converts Spark LEGACY values through the rebase-aware
+    /// expression adapter.
+    fn rebase_adapter_installed(plan: &Arc<dyn ExecutionPlan>) -> bool {
+        use datafusion::common::tree_node::{TreeNode as _, TreeNodeRecursion};
+        use datafusion::datasource::source::DataSourceExec;
+        let mut installed = false;
+        let _ = plan.apply(|node| {
+            if let Some(source) = node.downcast_ref::<DataSourceExec>()
+                && let Some((config, _)) = source.downcast_to_file_source::<ParquetSource>()
+            {
+                installed |= format!("{:?}", config.expr_adapter_factory)
+                    .contains("RebaseAwarePhysicalExprAdapterFactory");
+            }
+            Ok(TreeNodeRecursion::Continue)
+        });
+        installed
+    }
 
     /// Regression test for partition pruning in `load_cdf`.
     ///
@@ -926,6 +1022,139 @@ pub(crate) mod tests {
             ],
             &batches
         }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_cdf_rebases_spark_legacy_dates() -> TestResult {
+        let dir = tempfile::tempdir()?;
+        std::fs::create_dir(dir.path().join("_delta_log"))?;
+        let schema = Arc::new(Schema::new(vec![Field::new("d", DataType::Date32, false)]));
+        let file_path = dir.path().join("legacy.parquet");
+        let properties = WriterProperties::builder()
+            .set_key_value_metadata(Some(vec![
+                KeyValue::new("org.apache.spark.version".into(), Some("4.2.0".into())),
+                KeyValue::new("org.apache.spark.legacyDateTime".into(), Some("".into())),
+                KeyValue::new("org.apache.spark.timeZone".into(), Some("UTC".into())),
+            ]))
+            .build();
+        let mut writer = ArrowWriter::try_new(
+            std::fs::File::create(&file_path)?,
+            Arc::clone(&schema),
+            Some(properties),
+        )?;
+        writer.write(&RecordBatch::try_new(
+            schema,
+            vec![Arc::new(Date32Array::from(vec![-719_164]))],
+        )?)?;
+        writer.close()?;
+
+        let delta_schema = json!({"type":"struct","fields":[{
+            "name":"d","type":"date","nullable":false,"metadata":{}
+        }]});
+        let actions = [
+            json!({"protocol":{"minReaderVersion":1,"minWriterVersion":4}}),
+            json!({"metaData":{
+                "id":"51790000-0000-0000-0000-000000000001",
+                "format":{"provider":"parquet","options":{}},
+                "schemaString":delta_schema.to_string(),
+                "partitionColumns":[],
+                "configuration":{"delta.enableChangeDataFeed":"true"}
+            }}),
+            json!({"add":{
+                "path":"legacy.parquet","partitionValues":{},
+                "size":std::fs::metadata(&file_path)?.len(),
+                "modificationTime":0,"dataChange":true,
+                "stats":"{\"numRecords\":1}"
+            }}),
+        ];
+        std::fs::write(
+            dir.path().join("_delta_log/00000000000000000000.json"),
+            actions
+                .iter()
+                .map(serde_json::Value::to_string)
+                .collect::<Vec<_>>()
+                .join("\n"),
+        )?;
+
+        let table_uri = Url::from_directory_path(dir.path()).unwrap();
+        let table = DeltaTable::try_from_url(table_uri.clone()).await?;
+        let ctx = SessionContext::new();
+        let provider = DeltaCdfTableProvider::try_new(table.scan_cdf().with_starting_version(0))?;
+        ctx.register_table("cdf", Arc::new(provider))?;
+        let plan = ctx
+            .sql(
+                "SELECT CAST(d AS STRING) AS d, _change_type FROM cdf \
+                 WHERE d = DATE '0001-01-01'",
+            )
+            .await?
+            .create_physical_plan()
+            .await?;
+        assert!(rebase_adapter_installed(&plan));
+        let batches = collect(Arc::clone(&plan), ctx.task_ctx()).await?;
+        assert_batches_sorted_eq!(
+            &[
+                "+------------+--------------+",
+                "| d          | _change_type |",
+                "+------------+--------------+",
+                "| 0001-01-01 | insert       |",
+                "+------------+--------------+",
+            ],
+            &batches
+        );
+
+        // Fault injection: CDF reads LEGACY files through the same coverage guard.
+        for (fault, message) in [
+            (
+                crate::datafile::rebase::AdapterFault::DropKey,
+                "lost the internal rebase file key",
+            ),
+            (
+                crate::datafile::rebase::AdapterFault::UnknownKey,
+                "has no classified file",
+            ),
+            (
+                crate::datafile::rebase::AdapterFault::Bypass,
+                "without calendar rebasing",
+            ),
+        ] {
+            let faulty = crate::datafile::rebase::inject_adapter_fault(Arc::clone(&plan), fault)?;
+            let err = collect(faulty, ctx.task_ctx())
+                .await
+                .expect_err(&format!("{fault:?}: CDF must not return raw LEGACY values"))
+                .to_string();
+            assert!(err.contains(message), "{fault:?}: {err}");
+        }
+
+        let raw_table = DeltaTable::try_from_url(table_uri).await?;
+        let raw_ctx = SessionContext::new();
+        let raw_provider = DeltaCdfTableProvider::try_new(
+            raw_table
+                .scan_cdf()
+                .with_starting_version(0)
+                .with_spark_legacy_datetime_rebase(false),
+        )?;
+        raw_ctx.register_table("raw_cdf", Arc::new(raw_provider))?;
+        let raw_plan = raw_ctx
+            .sql("SELECT CAST(d AS STRING) AS d FROM raw_cdf")
+            .await?
+            .create_physical_plan()
+            .await?;
+        assert!(
+            !rebase_adapter_installed(&raw_plan),
+            "CDF opt-out must preserve the base DataFusion scan"
+        );
+        let raw = collect(raw_plan, raw_ctx.task_ctx()).await?;
+        assert_batches_sorted_eq!(
+            &[
+                "+------------+",
+                "| d          |",
+                "+------------+",
+                "| 0000-12-30 |",
+                "+------------+"
+            ],
+            &raw
+        );
         Ok(())
     }
 

@@ -2063,12 +2063,14 @@ mod datafusion_layer {
 
     #[derive(Clone, Copy, Debug)]
     pub(crate) enum RebaseFileKey {
+        Location,
         PartitionValue(usize),
     }
 
     impl RebaseFileKey {
         fn get(self, file: &PartitionedFile) -> Result<String> {
             match self {
+                Self::Location => Ok(file.object_meta.location.to_string()),
                 Self::PartitionValue(index) => {
                     scalar_string(file.partition_values.get(index).ok_or_else(|| {
                         DataFusionError::Internal(format!(
