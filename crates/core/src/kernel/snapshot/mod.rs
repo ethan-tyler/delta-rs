@@ -41,6 +41,7 @@ use futures::{StreamExt, TryStreamExt};
 use object_store::path::Path;
 use object_store::{ObjectStore, ObjectStoreExt as _};
 use serde_json::Deserializer;
+use tracing::{Instrument, debug_span};
 use url::Url;
 
 use super::{Action, CommitInfo, Metadata, Protocol};
@@ -249,6 +250,10 @@ impl Snapshot {
             }
             builder.build(engine.as_ref())
         })
+        .instrument(debug_span!(
+            target: "deltalake_core::kernel::snapshot::timing",
+            "kernel.snapshot.replay"
+        ))
         .await
         .map_err(|e| DeltaTableError::Generic(e.to_string()))?
         {
@@ -1422,7 +1427,7 @@ impl EagerSnapshot {
         // latest version. Rebuild from the catalog-provided log tail instead.
         // TODO(catalog-commits): make this incremental once kernel `builder_from` is wired with a
         // refreshed catalog log tail.
-        if log_store.catalog_log_tail().await?.is_some() {
+        if log_store.is_catalog_managed() {
             *self = EagerSnapshot::try_new(log_store, target_version).await?;
             return Ok(());
         }
