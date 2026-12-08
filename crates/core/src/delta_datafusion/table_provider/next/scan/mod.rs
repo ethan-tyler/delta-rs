@@ -269,6 +269,7 @@ pub(super) async fn execution_plan(
         limit,
         file_pruner,
         config.enable_spark_legacy_datetime_rebase,
+        config.enable_parquet_pushdown,
     )
     .await
 }
@@ -604,6 +605,7 @@ fn validate_dv_parquet_metadata(
     Ok(count)
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn get_data_scan_plan(
     session: &dyn Session,
     table_object_store: Option<&TableObjectStore>,
@@ -612,6 +614,7 @@ async fn get_data_scan_plan(
     limit: Option<usize>,
     file_pruner: Option<Arc<RuntimeScanFilePruner>>,
     enable_datetime_rebase: bool,
+    enable_parquet_pushdown: bool,
 ) -> Result<Arc<dyn ExecutionPlan>> {
     let ReplayedScanFiles {
         files,
@@ -827,6 +830,7 @@ async fn get_data_scan_plan(
             predicate,
             file_predicate: file_pruner.as_ref().map(|pruner| pruner.predicate()),
             enable_datetime_rebase: rebase_datetime_columns,
+            enable_parquet_pushdown,
         },
     )
     .await?;
@@ -1055,6 +1059,9 @@ struct ReadPlanConfig<'a> {
     /// safe with deletion vectors because it keeps or removes every row in a file together.
     file_predicate: Option<Arc<dyn PhysicalExpr>>,
     enable_datetime_rebase: bool,
+    /// Whether the scan config permits Parquet row-filter pushdown. The session setting
+    /// `datafusion.execution.parquet.pushdown_filters` must also be on for it to take effect.
+    enable_parquet_pushdown: bool,
 }
 
 fn build_parquet_source(
@@ -1085,6 +1092,7 @@ async fn get_read_plan(
         predicate,
         file_predicate,
         enable_datetime_rebase,
+        enable_parquet_pushdown,
     } = config;
     let mut plans = Vec::new();
 
@@ -1097,6 +1105,7 @@ async fn get_read_plan(
 
     let pq_options = crate::datafile::ReaderProperties::default().to_table_parquet_options(state);
     let metadata_size_hint = pq_options.global.metadata_size_hint;
+    let pushdown_filters = pq_options.global.pushdown_filters && enable_parquet_pushdown;
 
     let mut full_read_schema = SchemaBuilder::from(parquet_read_schema.as_ref().clone());
     full_read_schema.push(file_id_field.as_ref().clone().with_nullable(true));
@@ -1185,7 +1194,7 @@ async fn get_read_plan(
                         Ok(rewritten) => {
                             file_source = file_source
                                 .with_predicate(rewritten)
-                                .with_pushdown_filters(true);
+                                .with_pushdown_filters(pushdown_filters);
                         }
                         Err(err) => {
                             debug!(
@@ -1457,9 +1466,23 @@ mod tests {
                     predicate: $predicate,
                     file_predicate: $file_predicate,
                     enable_datetime_rebase: true,
+                    enable_parquet_pushdown: true,
                 },
             )
         };
+    }
+
+    fn create_parquet_pushdown_session() -> Arc<SessionContext> {
+        let session = Arc::new(create_session().into_inner());
+        session
+            .state_ref()
+            .write()
+            .config_mut()
+            .options_mut()
+            .execution
+            .parquet
+            .pushdown_filters = true;
+        session
     }
 
     struct SparkLegacyRebaseFixture {
@@ -4980,6 +5003,137 @@ mod tests {
         Ok(())
     }
 
+    /// Honouring `datafusion.execution.parquet.pushdown_filters` must not make a filter on a LEGACY
+    /// temporal column exact. The provider keeps it inexact, so the `FilterExec` above the scan
+    /// stays and decides the rows after conversion, whether or not Parquet filtered rows itself.
+    #[tokio::test]
+    async fn test_spark_legacy_dates_keep_filter_exec_when_parquet_pushdown_is_honoured()
+    -> TestResult {
+        use datafusion::common::tree_node::TreeNodeRecursion;
+        use datafusion::logical_expr::TableProviderFilterPushDown;
+        use datafusion::physical_plan::filter::FilterExec;
+        use datafusion::scalar::ScalarValue;
+
+        let days_to_micros = |day: i32| i64::from(day) * MICROS_PER_DAY + time_of_day(0);
+        // The raw values of the LEGACY file (Julian 1000-02-29 and 1000-03-02, which Spark rebases
+        // to 1000-03-01 and 1000-03-02) sort above every corrected value of the other file, but
+        // their logical values do not: only converted data filters and orders correctly.
+        let fixture = legacy_dates_fixture(vec![
+            DatesFile {
+                path: "a-legacy.parquet",
+                days: vec![RAW_DAY, RAW_DAY + 2],
+                micros: vec![days_to_micros(RAW_DAY), days_to_micros(RAW_DAY + 2)],
+                legacy: true,
+                stats: Some(dates_stats(2, ("1000-03-01", "1000-03-02"), None, true)),
+            },
+            DatesFile {
+                path: "b-corrected.parquet",
+                days: vec![CORRECTED_DAY, CORRECTED_DAY + 3],
+                micros: vec![
+                    days_to_micros(CORRECTED_DAY),
+                    days_to_micros(CORRECTED_DAY + 3),
+                ],
+                legacy: false,
+                stats: Some(dates_stats(2, ("1000-03-01", "1000-03-04"), None, true)),
+            },
+        ])
+        .await?;
+
+        let filter = col("d").eq(lit(ScalarValue::Date32(Some(CORRECTED_DAY))));
+        assert_eq!(
+            fixture.provider.supports_filters_pushdown(&[&filter])?,
+            vec![TableProviderFilterPushDown::Inexact],
+            "a filter on a LEGACY temporal column must stay inexact"
+        );
+
+        let overrides = std::collections::HashMap::from([
+            ("datafusion.execution.parquet.pruning".into(), "true".into()),
+            (
+                "datafusion.execution.parquet.pushdown_filters".into(),
+                "true".into(),
+            ),
+            (
+                "datafusion.execution.parquet.enable_page_index".into(),
+                "true".into(),
+            ),
+        ]);
+        let session = fixture.session(&overrides)?;
+
+        for (sql, expected) in [
+            (
+                "SELECT CAST(d AS STRING) AS d FROM legacy_rebase WHERE d = DATE '1000-03-01'",
+                vec!["1000-03-01", "1000-03-01"],
+            ),
+            (
+                "SELECT CAST(d AS STRING) AS d FROM legacy_rebase \
+                 WHERE d >= DATE '1000-03-01' ORDER BY d DESC LIMIT 2",
+                vec!["1000-03-04", "1000-03-02"],
+            ),
+        ] {
+            let plan = session.sql(sql).await?.create_physical_plan().await?;
+            let mut parquet_pushdown = Vec::new();
+            let mut filter_predicates = Vec::new();
+            plan.apply(|node| {
+                if let Some(filter) = node.downcast_ref::<FilterExec>() {
+                    filter_predicates.push(filter.predicate().to_string());
+                }
+                if let Some(source) = node.downcast_ref::<DataSourceExec>()
+                    && let Some((_, parquet)) = source.downcast_to_file_source::<ParquetSource>()
+                {
+                    parquet_pushdown.push(parquet.table_parquet_options().global.pushdown_filters);
+                }
+                Ok(TreeNodeRecursion::Continue)
+            })?;
+            let displayed = datafusion::physical_plan::displayable(plan.as_ref()).indent(true);
+            assert!(
+                rebase_adapter_installed(&plan),
+                "plan must convert through the rebase adapter: {displayed}"
+            );
+            assert_eq!(
+                parquet_pushdown,
+                vec![true],
+                "the session setting must reach the Parquet source: {displayed}"
+            );
+            assert!(
+                filter_predicates
+                    .iter()
+                    .any(|predicate| predicate.starts_with("d@")),
+                "the temporal predicate must stay in a FilterExec above the scan: {displayed}"
+            );
+            let rows: Vec<String> = sql_rows(&session, sql)
+                .await?
+                .into_iter()
+                .map(|mut row| row.remove(0))
+                .collect();
+            assert_eq!(rows, expected, "{sql}");
+        }
+
+        // The raw (unconverted) value of the first LEGACY row must not match; file statistics
+        // already prune every file here, so there is no scan left to inspect.
+        assert!(
+            sql_rows(
+                &session,
+                "SELECT d FROM legacy_rebase WHERE d = DATE '1000-03-06'"
+            )
+            .await?
+            .is_empty()
+        );
+
+        // A TopK without a static temporal predicate orders by converted values, too.
+        assert_eq!(
+            sql_rows(
+                &session,
+                "SELECT CAST(d AS STRING) AS d FROM legacy_rebase ORDER BY d DESC LIMIT 2"
+            )
+            .await?,
+            vec![
+                vec!["1000-03-04".to_string()],
+                vec!["1000-03-02".to_string()]
+            ],
+        );
+        Ok(())
+    }
+
     async fn assert_desc_topk_uses_rebased_order(reverse_file_order: bool) -> TestResult {
         let fixture = discriminating_topk_fixture(reverse_file_order).await?;
         let overrides = std::collections::HashMap::from([
@@ -6083,7 +6237,7 @@ mod tests {
     async fn test_parquet_plan_predicate() -> TestResult {
         let store = Arc::new(InMemory::new());
         let store_url = Url::parse("memory:///")?;
-        let session = Arc::new(create_session().into_inner());
+        let session = create_parquet_pushdown_session();
         session
             .runtime_env()
             .register_object_store(&store_url, store.clone());
@@ -6215,7 +6369,7 @@ mod tests {
 
         let store = Arc::new(InMemory::new());
         let store_url = Url::parse("memory:///")?;
-        let session = Arc::new(create_session().into_inner());
+        let session = create_parquet_pushdown_session();
         session
             .runtime_env()
             .register_object_store(&store_url, store.clone());
@@ -6289,7 +6443,7 @@ mod tests {
     async fn test_predicate_pushdown_allows_sql_literal_against_view_schema() -> TestResult {
         let store = Arc::new(InMemory::new());
         let store_url = Url::parse("memory:///")?;
-        let session = Arc::new(create_session().into_inner());
+        let session = create_parquet_pushdown_session();
         session
             .runtime_env()
             .register_object_store(&store_url, store.clone());
@@ -6363,7 +6517,7 @@ mod tests {
     async fn test_predicate_pushdown_allows_physical_column_mapping_names() -> TestResult {
         let store = Arc::new(InMemory::new());
         let store_url = Url::parse("memory:///")?;
-        let session = Arc::new(create_session().into_inner());
+        let session = create_parquet_pushdown_session();
         session
             .runtime_env()
             .register_object_store(&store_url, store.clone());
@@ -6452,7 +6606,7 @@ mod tests {
 
         let store = Arc::new(InMemory::new());
         let store_url = Url::parse("memory:///")?;
-        let session = Arc::new(create_session().into_inner());
+        let session = create_parquet_pushdown_session();
         session
             .runtime_env()
             .register_object_store(&store_url, store.clone());
