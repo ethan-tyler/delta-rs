@@ -26,7 +26,6 @@ use arrow_array::{
 };
 use arrow_cast::{CastOptions, cast_with_options};
 use arrow_schema::{DataType, Field, FieldRef, Schema, SchemaBuilder, SchemaRef};
-use dashmap::DashMap;
 use datafusion::{
     catalog::Session,
     common::{
@@ -46,7 +45,6 @@ use datafusion::{
     physical_expr::{Partitioning, conjunction, expressions::Column},
     physical_plan::{
         ExecutionPlan, PhysicalExpr,
-        coalesce_partitions::CoalescePartitionsExec,
         empty::EmptyExec,
         metrics::{ExecutionPlanMetricsSet, Gauge, MetricBuilder},
         union::UnionExec,
@@ -68,7 +66,7 @@ use deltalake_kernel_executor::io::storage::to_partitioned_file;
 use deltalake_kernel_executor::query::scan::expr_adapter::{
     DeltaPhysicalExprAdapterFactory, relax_schema_nested_nullability,
 };
-use futures::{Stream, StreamExt as _, TryStreamExt as _, future::ready};
+use futures::{Stream, StreamExt as _, TryStreamExt as _};
 use itertools::Itertools as _;
 use object_store::ObjectMeta;
 use parquet::arrow::RowNumber;
@@ -85,7 +83,7 @@ pub(crate) use self::runtime_filter::RuntimeFileFilter;
 use self::runtime_filter::RuntimeScanFilePruner;
 use super::{FileSelection, ResolvedFileSelection};
 use crate::{
-    DeltaTableError,
+    DeltaResult, DeltaTableError,
     delta_datafusion::{
         DeltaScanConfig,
         engine::{AsObjectStoreUrl as _, to_datafusion_scalar},
@@ -224,9 +222,7 @@ pub(super) async fn execution_plan(
 
 /// Load deletion-vector keep masks for the selected files.
 ///
-/// Drain [`ScanFileStream`] to start the DV loading tasks, then collect their
-/// results through [`ReceiverStreamBuilder::build`]. A successful collection
-/// waits for all DV tasks to finish.
+/// Drain [`ScanFileStream`], then load the selected DVs with bounded concurrency.
 pub(super) async fn replay_deletion_vectors(
     engine: Arc<dyn Engine>,
     scan_plan: &KernelScanPlan,
@@ -243,22 +239,21 @@ pub(super) async fn replay_deletion_vectors(
     );
     while stream.try_next().await?.is_some() {}
 
-    let dv_stream = stream.dv_stream.build();
-    // A DV task must return a keep mask.
-    let dvs: DashMap<_, _> = dv_stream
-        .and_then(|(url, dv, num_records, cardinality)| {
-            ready(match dv {
-                Some(keep_mask) => validate_dv_mask(&keep_mask, num_records, cardinality, &url)
-                    .and_then(|()| normalize_dv_keep_mask_for_api(keep_mask, num_records, &url))
-                    .map(|mask| (url.to_string(), mask))
-                    .map_err(DeltaTableError::from),
-                None => Err(DeltaTableError::generic(
-                    "Invariant violation: DV task spawned for file without deletion vector",
-                )),
-            })
+    // A DV load must return a keep mask.
+    let dvs: HashMap<_, _> = stream
+        .load_deletion_vectors()
+        .await?
+        .into_iter()
+        .map(|(url, dv, num_records, cardinality)| match dv {
+            Some(keep_mask) => validate_dv_mask(&keep_mask, num_records, cardinality, &url)
+                .and_then(|()| normalize_dv_keep_mask_for_api(keep_mask, num_records, &url))
+                .map(|mask| (url.to_string(), mask))
+                .map_err(DeltaTableError::from),
+            None => Err(DeltaTableError::generic(
+                "Invariant violation: DV load returned no selection vector",
+            )),
         })
-        .try_collect()
-        .await?;
+        .collect::<DeltaResult<_>>()?;
 
     let mut vectors: Vec<_> = dvs
         .into_iter()
@@ -402,20 +397,19 @@ async fn replay_files(
         })
         .collect();
 
-    let dv_stream = stream.dv_stream.build();
-    let dvs_by_url: HashMap<_, _> = dv_stream
-        .try_filter_map(|(url, dv, num_records, cardinality)| {
-            ready(match dv {
-                Some(mask) => validate_dv_mask(&mask, num_records, cardinality, &url)
-                    .map(|()| Some((url.to_string(), mask)))
-                    .map_err(DeltaTableError::from),
-                None => Err(DeltaTableError::generic(
-                    "Invariant violation: DV task returned no selection vector",
-                )),
-            })
+    let dvs_by_url: HashMap<_, _> = stream
+        .load_deletion_vectors()
+        .await?
+        .into_iter()
+        .map(|(url, dv, num_records, cardinality)| match dv {
+            Some(mask) => validate_dv_mask(&mask, num_records, cardinality, &url)
+                .map(|()| (url.to_string(), mask))
+                .map_err(DeltaTableError::from),
+            None => Err(DeltaTableError::generic(
+                "Invariant violation: DV load returned no selection vector",
+            )),
         })
-        .try_collect()
-        .await?;
+        .collect::<DeltaResult<_>>()?;
     let dvs = remap_deletion_vectors_to_internal_file_ids(&files, dvs_by_url)?;
 
     let metrics = ExecutionPlanMetricsSet::new();
@@ -735,13 +729,6 @@ async fn get_data_scan_plan(
         file_pruner.as_ref().map(|pruner| pruner.predicate()),
     )
     .await?;
-    let pq_plan = if has_deletion_vectors && pq_plan.properties().partitioning.partition_count() > 1
-    {
-        Arc::new(CoalescePartitionsExec::new(pq_plan)) as Arc<dyn ExecutionPlan>
-    } else {
-        pq_plan
-    };
-
     let transforms = Arc::new(transforms);
     let public_file_ids = Arc::new(public_file_ids);
     let exec = DeltaScanExec::new(
@@ -963,9 +950,8 @@ async fn get_read_plan(
     predicate: Option<&Expr>,
     enable_parquet_pushdown: bool,
     // Skips the files that the runtime file filter does not keep, see `RuntimeScanFilePruner`.
-    // `predicate` is not set when any selected file has a deletion vector, because it can remove
-    // individual rows and each deletion vector must see every physical row of its file. This
-    // file predicate remains safe because it keeps or removes a file with all of its rows.
+    // `file_predicate` keeps or removes complete files. The ordinary predicate may prune rows;
+    // DV readers carry absolute Parquet row numbers so their masks stay aligned.
     file_predicate: Option<Arc<dyn PhysicalExpr>>,
 ) -> Result<Arc<dyn ExecutionPlan>> {
     let mut plans = Vec::new();
@@ -1019,7 +1005,7 @@ async fn get_read_plan(
         // TODO(roeap); we might be able to also push selection vectors into the read plan
         // by creating parquet access plans. However we need to make sure this does not
         // interfere with other delta features like row ids.
-        if !has_deletion_vectors && let Some(pred) = predicate {
+        if let Some(pred) = predicate {
             match state.create_physical_expr(pred.clone(), &parquet_predicate_df_schema) {
                 Ok(physical) => match adapter_factory
                     .create(parquet_predicate_schema.clone(), full_read_schema.clone())
