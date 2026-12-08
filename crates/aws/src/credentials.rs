@@ -359,6 +359,52 @@ mod tests {
     use super::*;
     use serial_test::serial;
 
+    struct ScopedEnv {
+        key: &'static str,
+        original: Option<std::ffi::OsString>,
+    }
+
+    impl ScopedEnv {
+        fn set(key: &'static str, value: impl AsRef<std::ffi::OsStr>) -> Self {
+            let original = std::env::var_os(key);
+            // SAFETY: credential tests that mutate process environment are serialized.
+            unsafe { std::env::set_var(key, value) };
+            Self { key, original }
+        }
+
+        fn remove(key: &'static str) -> Self {
+            let original = std::env::var_os(key);
+            // SAFETY: credential tests that mutate process environment are serialized.
+            unsafe { std::env::remove_var(key) };
+            Self { key, original }
+        }
+    }
+
+    impl Drop for ScopedEnv {
+        fn drop(&mut self) {
+            // SAFETY: credential tests that mutate process environment are serialized.
+            unsafe {
+                match &self.original {
+                    Some(value) => std::env::set_var(self.key, value),
+                    None => std::env::remove_var(self.key),
+                }
+            }
+        }
+    }
+
+    fn static_options() -> HashMap<String, String> {
+        HashMap::from([
+            (
+                constants::AWS_ACCESS_KEY_ID.to_string(),
+                "test_id".to_string(),
+            ),
+            (
+                constants::AWS_SECRET_ACCESS_KEY.to_string(),
+                "test_secret".to_string(),
+            ),
+        ])
+    }
+
     fn reset_default_chain_builds() {
         DEFAULT_CHAIN_BUILDS.store(0, std::sync::atomic::Ordering::SeqCst);
     }
@@ -371,17 +417,8 @@ mod tests {
     #[serial]
     async fn static_credentials_skip_default_chain_while_missing_static_uses_it() {
         reset_default_chain_builds();
-        let options = HashMap::from([
-            (
-                constants::AWS_ACCESS_KEY_ID.to_string(),
-                "test_id".to_string(),
-            ),
-            (
-                constants::AWS_SECRET_ACCESS_KEY.to_string(),
-                "test_secret".to_string(),
-            ),
-            (constants::AWS_REGION.to_string(), "us-west-2".to_string()),
-        ]);
+        let mut options = static_options();
+        options.insert(constants::AWS_REGION.to_string(), "us-west-2".to_string());
 
         let config = resolve_credentials(&options).await.unwrap();
         assert_eq!(default_chain_builds(), 0);
@@ -389,6 +426,67 @@ mod tests {
             config.region().map(|region| region.as_ref()),
             Some("us-west-2")
         );
+
+        let mut options = static_options();
+        options.insert("region".to_string(), "us-east-1".to_string());
+        let config = resolve_credentials(&options).await.unwrap();
+        assert_eq!(default_chain_builds(), 0);
+        assert_eq!(
+            config.region().map(|region| region.as_ref()),
+            Some("us-east-1")
+        );
+
+        {
+            let _region = ScopedEnv::set(constants::AWS_REGION, "us-east-2");
+            let _default_region = ScopedEnv::remove("AWS_DEFAULT_REGION");
+            let config = resolve_credentials(&static_options()).await.unwrap();
+            assert_eq!(default_chain_builds(), 0);
+            assert_eq!(
+                config.region().map(|region| region.as_ref()),
+                Some("us-east-2")
+            );
+        }
+
+        let config_path = std::env::temp_dir().join(format!(
+            "delta-rs-static-region-{}-{}.config",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::write(
+            &config_path,
+            "[profile static-region-test]\nregion = ap-southeast-2\n",
+        )
+        .unwrap();
+        {
+            let _config_file = ScopedEnv::set("AWS_CONFIG_FILE", &config_path);
+            let _region = ScopedEnv::remove(constants::AWS_REGION);
+            let _default_region = ScopedEnv::remove("AWS_DEFAULT_REGION");
+            let mut options = static_options();
+            options.insert(
+                constants::AWS_PROFILE.to_string(),
+                "static-region-test".to_string(),
+            );
+            let config = resolve_credentials(&options).await.unwrap();
+            assert_eq!(default_chain_builds(), 0);
+            assert_eq!(
+                config.region().map(|region| region.as_ref()),
+                Some("ap-southeast-2")
+            );
+        }
+
+        std::fs::write(&config_path, "").unwrap();
+        {
+            let _config_file = ScopedEnv::set("AWS_CONFIG_FILE", &config_path);
+            let _region = ScopedEnv::remove(constants::AWS_REGION);
+            let _default_region = ScopedEnv::remove("AWS_DEFAULT_REGION");
+            let config = resolve_credentials(&static_options()).await.unwrap();
+            assert_eq!(default_chain_builds(), 0);
+            assert!(config.region().is_none());
+        }
+        std::fs::remove_file(config_path).unwrap();
 
         reset_default_chain_builds();
         let config = resolve_credentials(&HashMap::new()).await.unwrap();
