@@ -31,10 +31,10 @@ use datafusion::{
     catalog::Session,
     common::{
         ColumnStatistics, HashMap, Result, ScalarValue, Statistics, ToDFSchema,
-        internal_datafusion_err, plan_err, stats::Precision,
+        config::TableParquetOptions, internal_datafusion_err, plan_err, stats::Precision,
     },
     datasource::physical_plan::{
-        ParquetSource,
+        ParquetFileReaderFactory, ParquetSource,
         parquet::{CachedParquetFileReaderFactory, metadata::DFParquetMetadata},
         wrap_partition_type_in_dict, wrap_partition_value_in_dict,
     },
@@ -781,12 +781,14 @@ async fn get_data_scan_plan(
     let pq_plan = get_read_plan(
         session,
         files_by_store,
-        &scan_plan.parquet_read_schema,
-        &scan_plan.parquet_predicate_schema,
-        limit,
-        &file_id_field,
-        predicate,
-        file_pruner.as_ref().map(|pruner| pruner.predicate()),
+        ReadPlanConfig {
+            parquet_read_schema: &scan_plan.parquet_read_schema,
+            parquet_predicate_schema: &scan_plan.parquet_predicate_schema,
+            limit,
+            file_id_field: &file_id_field,
+            predicate,
+            file_predicate: file_pruner.as_ref().map(|pruner| pruner.predicate()),
+        },
     )
     .await?;
     let pq_plan = if has_deletion_vectors && pq_plan.properties().partitioning.partition_count() > 1
@@ -1000,27 +1002,48 @@ fn partitioned_files_to_file_groups_with_limit(
     file_groups
 }
 
-#[allow(clippy::too_many_arguments)]
+struct ReadPlanConfig<'a> {
+    /// Physical file columns read from Parquet, excluding partitions and the synthetic file ID.
+    /// This may contain Arrow view types selected by [`DeltaScanConfig`].
+    parquet_read_schema: &'a SchemaRef,
+    /// Schema used to bind Parquet predicates, including a synthetic file ID when exposed.
+    parquet_predicate_schema: &'a SchemaRef,
+    limit: Option<usize>,
+    file_id_field: &'a FieldRef,
+    predicate: Option<&'a Expr>,
+    /// Whole-file runtime predicate from [`RuntimeScanFilePruner`]. Unlike `predicate`, this is
+    /// safe with deletion vectors because it keeps or removes every row in a file together.
+    file_predicate: Option<Arc<dyn PhysicalExpr>>,
+}
+
+fn build_parquet_source(
+    table_schema: TableSchema,
+    pq_options: TableParquetOptions,
+    reader_factory: Arc<dyn ParquetFileReaderFactory>,
+    metadata_size_hint: Option<usize>,
+) -> ParquetSource {
+    let source = ParquetSource::new(table_schema)
+        .with_table_parquet_options(pq_options)
+        .with_parquet_file_reader_factory(reader_factory);
+    match metadata_size_hint {
+        Some(hint) => source.with_metadata_size_hint(hint),
+        None => source,
+    }
+}
+
 async fn get_read_plan(
     state: &dyn Session,
     files_by_store: impl IntoIterator<Item = FilesByStore>,
-    // Schema of physical file columns to read from Parquet (no Delta partitions, no file-id).
-    //
-    // This is also the schema used for Parquet pruning/pushdown. It may include view types
-    // (e.g. Utf8View/BinaryView) depending on `DeltaScanConfig`.
-    parquet_read_schema: &SchemaRef,
-    // Predicate binding schema used to bind Parquet predicates, including the synthetic file id
-    // column when the provider exposes it.
-    parquet_predicate_schema: &SchemaRef,
-    limit: Option<usize>,
-    file_id_field: &FieldRef,
-    predicate: Option<&Expr>,
-    // Skips the files that the runtime file filter does not keep, see `RuntimeScanFilePruner`.
-    // `predicate` is not set when the table has deletion vectors, because it can remove single
-    // rows, and the deletion vector of a file must see all rows of that file. This predicate is
-    // always set, because it keeps or removes a file with all its rows.
-    file_predicate: Option<Arc<dyn PhysicalExpr>>,
+    config: ReadPlanConfig<'_>,
 ) -> Result<Arc<dyn ExecutionPlan>> {
+    let ReadPlanConfig {
+        parquet_read_schema,
+        parquet_predicate_schema,
+        limit,
+        file_id_field,
+        predicate,
+        file_predicate,
+    } = config;
     let mut plans = Vec::new();
 
     // Relax nested-field nullability on the schema handed to the parquet source:
@@ -1061,12 +1084,12 @@ async fn get_read_plan(
             builder.build()
         };
         let full_table_schema = table_schema.table_schema().clone();
-        let mut file_source = ParquetSource::new(table_schema)
-            .with_table_parquet_options(pq_options.clone())
-            .with_parquet_file_reader_factory(reader_factory);
-        if let Some(hint) = metadata_size_hint {
-            file_source = file_source.with_metadata_size_hint(hint);
-        }
+        let mut file_source = build_parquet_source(
+            table_schema,
+            pq_options.clone(),
+            reader_factory,
+            metadata_size_hint,
+        );
 
         // TODO(roeap); we might be able to also push selection vectors into the read plan
         // by creating parquet access plans. However we need to make sure this does not
@@ -1313,6 +1336,24 @@ mod tests {
     };
 
     use super::{plan::build_parquet_predicate_schema, *};
+
+    macro_rules! test_read_plan {
+        ($state:expr, $files:expr, $read:expr, $predicate_schema:expr, $limit:expr,
+         $file_id:expr, $predicate:expr, $file_predicate:expr $(,)?) => {
+            get_read_plan(
+                $state,
+                $files,
+                ReadPlanConfig {
+                    parquet_read_schema: $read,
+                    parquet_predicate_schema: $predicate_schema,
+                    limit: $limit,
+                    file_id_field: $file_id,
+                    predicate: $predicate,
+                    file_predicate: $file_predicate,
+                },
+            )
+        };
+    }
 
     fn memory_log_store(store: Arc<dyn ObjectStore>, path: &str) -> LogStoreRef {
         let location =
@@ -2038,7 +2079,7 @@ mod tests {
         let parquet_predicate_schema =
             build_parquet_predicate_schema(&arrow_schema, &file_id_field);
 
-        let plan = get_read_plan(
+        let plan = test_read_plan!(
             &session.state(),
             files_by_store.clone(),
             &arrow_schema,
@@ -2062,7 +2103,7 @@ mod tests {
         assert_batches_sorted_eq!(&expected, &batches);
 
         // respect limits
-        let plan = get_read_plan(
+        let plan = test_read_plan!(
             &session.state(),
             files_by_store.clone(),
             &arrow_schema,
@@ -2091,7 +2132,7 @@ mod tests {
         ]));
         let parquet_predicate_schema_extended =
             build_parquet_predicate_schema(&arrow_schema_extended, &file_id_field);
-        let plan = get_read_plan(
+        let plan = test_read_plan!(
             &session.state(),
             files_by_store.clone(),
             &arrow_schema_extended,
@@ -2166,7 +2207,7 @@ mod tests {
         let parquet_predicate_schema =
             build_parquet_predicate_schema(&arrow_schema, &file_id_field);
 
-        let plan = get_read_plan(
+        let plan = test_read_plan!(
             &session.state(),
             files_by_store.clone(),
             &arrow_schema,
@@ -2205,7 +2246,7 @@ mod tests {
         ]));
         let parquet_predicate_schema_extended =
             build_parquet_predicate_schema(&arrow_schema_extended, &file_id_field);
-        let plan = get_read_plan(
+        let plan = test_read_plan!(
             &session.state(),
             files_by_store.clone(),
             &arrow_schema_extended,
@@ -2393,7 +2434,7 @@ mod tests {
         let parquet_predicate_schema =
             build_parquet_predicate_schema(&arrow_schema, &file_id_field);
 
-        let plan = get_read_plan(
+        let plan = test_read_plan!(
             &session.state(),
             files_by_store.clone(),
             &arrow_schema,
@@ -2458,7 +2499,7 @@ mod tests {
             build_parquet_predicate_schema(&arrow_schema, &file_id_field);
 
         let predicate = col("id").eq(lit(2i32));
-        let plan = get_read_plan(
+        let plan = test_read_plan!(
             &session.state(),
             files_by_store.clone(),
             &arrow_schema,
@@ -2522,7 +2563,7 @@ mod tests {
             build_parquet_predicate_schema(&logical_schema, &file_id_field);
         let predicate = col("missing").eq(lit(1i32));
 
-        let plan = get_read_plan(
+        let plan = test_read_plan!(
             &session.state(),
             files_by_store,
             &parquet_read_schema,
@@ -2599,7 +2640,7 @@ mod tests {
             build_parquet_predicate_schema(&parquet_read_schema, &file_id_field);
 
         let predicate = col("name").eq(lit(ScalarValue::Utf8View(Some("bob".to_string()))));
-        let plan = get_read_plan(
+        let plan = test_read_plan!(
             &session.state(),
             files_by_store,
             &parquet_read_schema,
@@ -2673,7 +2714,7 @@ mod tests {
             build_parquet_predicate_schema(&parquet_read_schema, &file_id_field);
 
         let predicate = col("name").eq(lit("bob"));
-        let plan = get_read_plan(
+        let plan = test_read_plan!(
             &session.state(),
             files_by_store,
             &parquet_read_schema,
@@ -2748,7 +2789,7 @@ mod tests {
             build_parquet_predicate_schema(&parquet_read_schema, &file_id_field);
 
         let predicate = col(physical_name).eq(lit("bob"));
-        let plan = get_read_plan(
+        let plan = test_read_plan!(
             &session.state(),
             files_by_store,
             &parquet_read_schema,
@@ -2835,7 +2876,7 @@ mod tests {
             build_parquet_predicate_schema(&parquet_read_schema, &file_id_field);
 
         let predicate = col("data").eq(lit(ScalarValue::BinaryView(Some(b"bbb".to_vec()))));
-        let plan = get_read_plan(
+        let plan = test_read_plan!(
             &session.state(),
             files_by_store,
             &parquet_read_schema,
