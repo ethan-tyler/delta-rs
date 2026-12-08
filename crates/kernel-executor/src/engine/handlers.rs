@@ -14,6 +14,7 @@ use delta_kernel::{
     KernelResultIteratorStatic as DeltaResultIteratorStatic, ParquetFooter, ParquetHandler,
     PredicateRef, StorageHandler,
 };
+use futures::StreamExt as _;
 use url::Url;
 
 use crate::DataFusionPlanExecutor;
@@ -70,25 +71,53 @@ impl StorageHandler for PlanBasedStorageHandler {
     }
 }
 
-/// Reads `files` one plan at a time, built when the iterator reaches the file.
-fn scan_per_file(
+/// Maximum number of log-file scans executing at once.
+const MAX_CONCURRENT_FILE_SCANS: usize = 16;
+
+/// Reads files concurrently while retaining their input order in the returned iterator.
+fn scan_per_file<F>(
     executor: Arc<DataFusionPlanExecutor>,
     files: &[FileMeta],
     schema: SchemaRef,
-    scan: impl Fn(Vec<FileMeta>, SchemaRef) -> DeltaResult<PlanBuilder> + Send + 'static,
-) -> DeltaResult<FileDataReadResultIterator> {
-    let batches = Vec::from(files).into_iter().flat_map(move |file| {
-        let batches: FileDataReadResultIterator = match scan(vec![file], schema.clone())
-            .and_then(|builder| builder.build())
-            .and_then(|plan| executor.execute_op(Operation::QueryPlan(plan)))
-            .and_then(PlanResult::into_data)
-        {
-            Ok(batches) => batches,
-            Err(err) => Box::new(std::iter::once(Err(err))),
-        };
-        batches
+    scan: F,
+) -> DeltaResult<FileDataReadResultIterator>
+where
+    F: Fn(Vec<FileMeta>, SchemaRef) -> DeltaResult<PlanBuilder> + Send + Sync + 'static,
+{
+    let scan = Arc::new(scan);
+    let handle = crate::runtime::query_handle(executor.handle())?;
+    let results = crate::runtime::block_on(&handle, {
+        let handle = handle.clone();
+        let files = Vec::from(files);
+        async move {
+            futures::stream::iter(files.into_iter().map(|file| {
+                let executor = executor.clone();
+                let schema = schema.clone();
+                let scan = scan.clone();
+                handle.spawn_blocking(move || {
+                    let batches = scan(vec![file], schema)
+                        .and_then(|builder| builder.build())
+                        .and_then(|plan| executor.execute_op(Operation::QueryPlan(plan)))
+                        .and_then(PlanResult::into_data)?;
+                    batches.collect::<DeltaResult<Vec<_>>>()
+                })
+            }))
+            .buffered(MAX_CONCURRENT_FILE_SCANS)
+            .map(|joined| {
+                joined.unwrap_or_else(|err| {
+                    Err(Error::generic(format!("log file scan task failed: {err}")))
+                })
+            })
+            .collect::<Vec<_>>()
+            .await
+        }
     });
-    Ok(Box::new(batches))
+    Ok(Box::new(results.into_iter().flat_map(
+        |result| match result {
+            Ok(batches) => batches.into_iter().map(Ok).collect(),
+            Err(err) => vec![Err(err)],
+        },
+    )))
 }
 
 /// A [`JsonHandler`] whose file reads are [`ScanJson`](delta_kernel::plans::ir::nodes::ScanJson)

@@ -18,6 +18,7 @@ use crate::delta_datafusion::engine::AsObjectStoreUrl;
 use crate::delta_datafusion::planner::DeltaPlanner;
 use crate::errors::{DeltaResult, DeltaTableError};
 use crate::logstore::LogStore;
+use crate::logstore::read_cache::LogReadCache;
 
 /// Create a default [`DeltaSessionContext`], a DataFusion session pre-configured with the
 /// settings delta-rs relies on (custom planner, object-store registration, etc.).
@@ -105,8 +106,11 @@ where
     fn ensure_object_store_registered(&self, log_store: &dyn LogStore) -> DeltaResult<()> {
         let url = log_store.root_url().as_object_store_url();
         if self.runtime_env().object_store(&url).is_err() {
+            let store = Arc::new(LogReadCache::immutable_log_files(
+                log_store.root_object_store(),
+            ));
             self.runtime_env()
-                .register_object_store(url.as_ref(), log_store.root_object_store());
+                .register_object_store(url.as_ref(), store);
         }
         Ok(())
     }
