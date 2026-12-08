@@ -640,7 +640,7 @@ async fn datafusion_concurrent_log_reads_preserve_the_serial_error() {
     .await
     .unwrap();
 
-    let (_concurrent_store, concurrent_engine, files) = datafusion_json_fixture(Some(failed)).await;
+    let (concurrent_store, concurrent_engine, files) = datafusion_json_fixture(Some(failed)).await;
     let concurrent_json = concurrent_engine.json_handler();
     let concurrent = tokio::task::spawn_blocking(move || {
         x_values(
@@ -658,6 +658,14 @@ async fn datafusion_concurrent_log_reads_preserve_the_serial_error() {
         std::mem::discriminant(&serial)
     );
     assert_eq!(concurrent.to_string(), serial.to_string());
+    assert!(
+        concurrent_store.max_in_flight() > 1,
+        "erroring reads were serial"
+    );
+    assert!(
+        concurrent_store.max_in_flight() <= 16,
+        "erroring reads exceeded the bound"
+    );
 }
 
 #[tokio::test]

@@ -369,7 +369,7 @@ mod tests {
 
     #[tokio::test]
     #[serial]
-    async fn static_credentials_skip_the_default_chain_and_keep_option_region() {
+    async fn static_credentials_skip_default_chain_while_missing_static_uses_it() {
         reset_default_chain_builds();
         let options = HashMap::from([
             (
@@ -389,6 +389,11 @@ mod tests {
             config.region().map(|region| region.as_ref()),
             Some("us-west-2")
         );
+
+        reset_default_chain_builds();
+        let config = resolve_credentials(&HashMap::new()).await.unwrap();
+        assert_eq!(default_chain_builds(), 1);
+        assert!(config.credentials_provider().is_some());
     }
 
     #[tokio::test]
@@ -417,15 +422,6 @@ mod tests {
             config.region().map(|region| region.as_ref()),
             Some("us-west-2")
         );
-    }
-
-    #[tokio::test]
-    #[serial]
-    async fn missing_static_credentials_still_build_the_default_chain() {
-        reset_default_chain_builds();
-        let config = resolve_credentials(&HashMap::new()).await.unwrap();
-        assert_eq!(default_chain_builds(), 1);
-        assert!(config.credentials_provider().is_some());
     }
 
     #[tokio::test]
