@@ -60,6 +60,7 @@ use datafusion_datasource::{
 use datafusion_physical_expr_adapter::{
     BatchAdapter, BatchAdapterFactory, PhysicalExprAdapterFactory,
 };
+use delta_kernel::engine::arrow_conversion::TryIntoArrow as _;
 use delta_kernel::{
     Engine, Expression, engine::arrow_data::ArrowEngineData, expressions::StructData,
     scan::ScanMetadata, table_features::TableFeature,
@@ -71,8 +72,10 @@ use deltalake_kernel_executor::query::scan::expr_adapter::{
 use futures::{Stream, StreamExt as _, TryStreamExt as _, future::ready};
 use itertools::Itertools as _;
 use object_store::ObjectMeta;
-use parquet::arrow::RowNumber;
-use parquet::file::metadata::{PageIndexPolicy, ParquetMetaData};
+use parquet::{
+    arrow::RowNumber,
+    file::metadata::{PageIndexPolicy, ParquetMetaData},
+};
 use tracing::debug;
 use url::Url;
 
@@ -86,6 +89,7 @@ use self::runtime_filter::RuntimeScanFilePruner;
 use super::{FileSelection, ResolvedFileSelection};
 use crate::{
     DeltaTableError,
+    datafile::rebase,
     delta_datafusion::{
         DeltaScanConfig,
         engine::{AsObjectStoreUrl as _, to_datafusion_scalar},
@@ -264,6 +268,7 @@ pub(super) async fn execution_plan(
         replayed,
         limit,
         file_pruner,
+        config.enable_spark_legacy_datetime_rebase,
     )
     .await
 }
@@ -606,6 +611,7 @@ async fn get_data_scan_plan(
     replayed: ReplayedScanFiles,
     limit: Option<usize>,
     file_pruner: Option<Arc<RuntimeScanFilePruner>>,
+    enable_datetime_rebase: bool,
 ) -> Result<Arc<dyn ExecutionPlan>> {
     let ReplayedScanFiles {
         files,
@@ -623,7 +629,33 @@ async fn get_data_scan_plan(
     // Create one `DataSourceExec` plan for each store.
     // Add a compact scan file id as a partition value for file correlation.
     // The exec maps that id back to the public file path only when the file column is projected.
-    let to_store_file = |(file_index, f): (usize, ScanFileContext)| {
+    let rebaseable_stat_columns: Vec<bool> = scan_plan
+        .scan
+        .physical_schema()
+        .fields()
+        .map(|field| {
+            (&field.data_type)
+                .try_into_arrow()
+                .map(|data_type| rebase::data_type_contains_rebaseable_datetime(&data_type))
+                .unwrap_or(true)
+        })
+        .collect();
+    let to_store_file = |(file_index, mut f): (usize, ScanFileContext)| {
+        if has_deletion_vectors && enable_datetime_rebase {
+            // A deletion vector scan converts after decoding (see
+            // `DeltaScanExec::with_datetime_rebase`), so it must not receive Delta-log
+            // constants for these columns.
+            for (column, rebaseable) in f
+                .stats
+                .column_statistics
+                .iter_mut()
+                .zip(&rebaseable_stat_columns)
+            {
+                if *rebaseable {
+                    *column = ColumnStatistics::new_unknown();
+                }
+            }
+        }
         if let Some(part_stata) = &f.partitions {
             update_partition_stats(part_stata, &f.stats, &mut partition_stats)?;
         }
@@ -777,6 +809,12 @@ async fn get_data_scan_plan(
     } else {
         scan_plan.parquet_predicate.as_ref()
     };
+    let rebase_datetime_columns = enable_datetime_rebase
+        && scan_plan
+            .parquet_read_schema
+            .fields()
+            .iter()
+            .any(|field| rebase::data_type_contains_rebaseable_datetime(field.data_type()));
     let file_id_field = scan_plan.contract.file_id_field.clone();
     let pq_plan = get_read_plan(
         session,
@@ -788,6 +826,7 @@ async fn get_data_scan_plan(
             file_id_field: &file_id_field,
             predicate,
             file_predicate: file_pruner.as_ref().map(|pruner| pruner.predicate()),
+            enable_datetime_rebase: rebase_datetime_columns,
         },
     )
     .await?;
@@ -809,7 +848,8 @@ async fn get_data_scan_plan(
         partition_stats,
         metrics,
     )
-    .with_file_pruner(file_pruner);
+    .with_file_pruner(file_pruner)
+    .with_datetime_rebase(rebase_datetime_columns, has_deletion_vectors);
 
     Ok(Arc::new(exec))
 }
@@ -1014,6 +1054,7 @@ struct ReadPlanConfig<'a> {
     /// Whole-file runtime predicate from [`RuntimeScanFilePruner`]. Unlike `predicate`, this is
     /// safe with deletion vectors because it keeps or removes every row in a file together.
     file_predicate: Option<Arc<dyn PhysicalExpr>>,
+    enable_datetime_rebase: bool,
 }
 
 fn build_parquet_source(
@@ -1043,6 +1084,7 @@ async fn get_read_plan(
         file_id_field,
         predicate,
         file_predicate,
+        enable_datetime_rebase,
     } = config;
     let mut plans = Vec::new();
 
@@ -1060,13 +1102,54 @@ async fn get_read_plan(
     full_read_schema.push(file_id_field.as_ref().clone().with_nullable(true));
     let full_read_schema = Arc::new(full_read_schema.finish());
     let parquet_predicate_df_schema = parquet_predicate_schema.clone().to_dfschema()?;
-    let adapter_factory = Arc::new(DeltaPhysicalExprAdapterFactory);
-
+    let rebase_datetime_columns = enable_datetime_rebase
+        && parquet_read_schema
+            .fields()
+            .iter()
+            .any(|field| rebase::data_type_contains_rebaseable_datetime(field.data_type()));
+    let adapter_factory: Arc<dyn PhysicalExprAdapterFactory> = if rebase_datetime_columns {
+        Arc::new(rebase::RebaseAwarePhysicalExprAdapterFactory::new(
+            Arc::new(DeltaPhysicalExprAdapterFactory),
+        ))
+    } else {
+        Arc::new(DeltaPhysicalExprAdapterFactory)
+    };
+    let session_timezone = state
+        .config_options()
+        .execution
+        .time_zone
+        .as_ref()
+        .map(|timezone| timezone.to_string());
     for (store_url, files, has_deletion_vectors, scan_cache) in files_by_store.into_iter() {
+        if files.is_empty() {
+            continue;
+        }
         let store = state.runtime_env().object_store(&store_url)?;
         let metadata_cache = scan_cache
             .unwrap_or_else(|| state.runtime_env().cache_manager.get_file_metadata_cache());
-        let reader_factory = Arc::new(CachedParquetFileReaderFactory::new(store, metadata_cache));
+
+        // Rebase classification is attached to the reader's normal metadata load. Files skipped
+        // by the runtime filter never create a reader and therefore never read a footer for it.
+        let cached_reader = Arc::new(CachedParquetFileReaderFactory::new(
+            Arc::clone(&store),
+            Arc::clone(&metadata_cache),
+        ));
+        let reader_factory: Arc<dyn ParquetFileReaderFactory> = if rebase_datetime_columns {
+            let inner: Arc<dyn ParquetFileReaderFactory> = cached_reader.clone();
+            Arc::new(rebase::RebaseAwareParquetFileReaderFactory::new(
+                inner,
+                Arc::clone(parquet_read_schema),
+                session_timezone.clone(),
+                rebase::RebaseFileKey::PartitionValue(0),
+                if has_deletion_vectors {
+                    rebase::RebaseClaim::Decoded
+                } else {
+                    rebase::RebaseClaim::Adapter
+                },
+            ))
+        } else {
+            cached_reader.clone()
+        };
 
         // NOTE: In the "next" provider, DataFusion's Parquet scan partition fields are file-id
         // only. Delta partition columns/values are injected via kernel transforms and handled
@@ -1087,13 +1170,12 @@ async fn get_read_plan(
         let mut file_source = build_parquet_source(
             table_schema,
             pq_options.clone(),
-            reader_factory,
+            Arc::clone(&reader_factory),
             metadata_size_hint,
         );
 
-        // TODO(roeap); we might be able to also push selection vectors into the read plan
-        // by creating parquet access plans. However we need to make sure this does not
-        // interfere with other delta features like row ids.
+        // The per-file adapter sees footer metadata after the normal metadata read and
+        // neutralises only conjuncts that are unsafe for that file's LEGACY leaves.
         if !has_deletion_vectors && let Some(pred) = predicate {
             match state.create_physical_expr(pred.clone(), &parquet_predicate_df_schema) {
                 Ok(physical) => match adapter_factory
@@ -1156,11 +1238,17 @@ async fn get_read_plan(
         }
 
         let file_group_count = file_groups.len();
-        let builder = FileScanConfigBuilder::new(store_url, Arc::new(file_source))
+        let builder = FileScanConfigBuilder::new(store_url.clone(), Arc::new(file_source))
             .with_file_groups(file_groups)
             .with_statistics(statistics)
             .with_limit(if has_deletion_vectors { None } else { limit })
-            .with_expr_adapter(Some(adapter_factory.clone() as _));
+            .with_expr_adapter(Some(if has_deletion_vectors {
+                // Scans with virtual columns lose the file key, see
+                // `DeltaScanExec::with_datetime_rebase`.
+                Arc::new(DeltaPhysicalExprAdapterFactory) as Arc<dyn PhysicalExprAdapterFactory>
+            } else {
+                adapter_factory.clone()
+            }));
         let builder = if has_deletion_vectors {
             builder
                 .with_output_partitioning(Some(Partitioning::UnknownPartitioning(file_group_count)))
@@ -1169,14 +1257,22 @@ async fn get_read_plan(
         };
         let config = builder.build();
 
-        plans.push(DataSourceExec::from_data_source(config) as Arc<dyn ExecutionPlan>);
+        let scan = DataSourceExec::from_data_source(config) as Arc<dyn ExecutionPlan>;
+        plans.push(if rebase_datetime_columns {
+            // Directly on the scan: it binds the readers the scan creates to the run, and checks
+            // at the end of the run that every LEGACY file was converted.
+            Arc::new(rebase::RebaseCoverageExec::new(scan)) as Arc<dyn ExecutionPlan>
+        } else {
+            scan
+        });
     }
 
-    Ok(match plans.len() {
-        0 => Arc::new(EmptyExec::new(full_read_schema.clone())),
+    let plan = match plans.len() {
+        0 => Arc::new(EmptyExec::new(full_read_schema.clone())) as Arc<dyn ExecutionPlan>,
         1 => plans.remove(0),
         _ => UnionExec::try_new(plans)?,
-    })
+    };
+    Ok(plan)
 }
 
 // Small helper to reuse some code between exec and exec_meta
@@ -1306,24 +1402,33 @@ impl SchemaAdapter {
 #[cfg(test)]
 mod tests {
     use arrow::array::AsArray;
-    use arrow_array::Array;
+    use arrow_array::{Array, ArrayRef};
     use arrow_array::{
         BinaryArray, BinaryViewArray, Int32Array, Int64Array, RecordBatch, RecordBatchOptions,
         StringArray, StringViewArray, StructArray,
     };
     use arrow_schema::{ArrowError, DataType, Field, Fields, Schema};
     use datafusion::{
+        common::tree_node::TreeNode,
+        datasource::TableProvider,
         error::DataFusionError,
         physical_plan::collect,
-        prelude::{col, lit},
+        prelude::{SessionContext, col, lit},
     };
     use delta_kernel::FileMeta;
-    use object_store::{ObjectStoreExt as _, memory::InMemory, path::Path};
+    use object_store::{ObjectStore, ObjectStoreExt as _, memory::InMemory, path::Path};
     use parquet::arrow::ArrowWriter;
+    use parquet::data_type::{Int32Type, Int64Type, Int96, Int96Type};
+    use parquet::file::{
+        metadata::KeyValue,
+        properties::{EnabledStatistics, WriterProperties},
+        writer::SerializedFileWriter,
+    };
+    use parquet::schema::parser::parse_message_type;
     use url::Url;
 
     use crate::{
-        ObjectStore, assert_batches_sorted_eq,
+        assert_batches_sorted_eq,
         delta_datafusion::{
             DeltaScanConfig, MissingSelectedFilePolicy,
             engine::DataFusionEngine,
@@ -1332,7 +1437,7 @@ mod tests {
         },
         kernel::Snapshot,
         logstore::{LogStoreRef, StorageConfig, logstore_with},
-        test_utils::{TestResult, TestTables},
+        test_utils::{TestResult, TestTables, open_fs_path},
     };
 
     use super::{plan::build_parquet_predicate_schema, *};
@@ -1350,9 +1455,568 @@ mod tests {
                     file_id_field: $file_id,
                     predicate: $predicate,
                     file_predicate: $file_predicate,
+                    enable_datetime_rebase: true,
                 },
             )
         };
+    }
+
+    struct SparkLegacyRebaseFixture {
+        provider: Arc<dyn TableProvider>,
+        store_url: Url,
+        store: Arc<dyn ObjectStore>,
+        snapshot: Snapshot,
+        log_store: Arc<dyn crate::logstore::LogStore>,
+    }
+
+    impl SparkLegacyRebaseFixture {
+        fn session(
+            &self,
+            overrides: &std::collections::HashMap<String, String>,
+        ) -> TestResult<Arc<SessionContext>> {
+            let session = Arc::new(
+                crate::delta_datafusion::session::DeltaSessionContext::new_with_session_overrides(
+                    overrides,
+                )?
+                .into_inner(),
+            );
+            session
+                .runtime_env()
+                .register_object_store(&self.store_url, Arc::clone(&self.store));
+            session.register_table("legacy_rebase", Arc::clone(&self.provider))?;
+            Ok(session)
+        }
+    }
+
+    async fn upload_commit_provider_fixture(
+        table: &crate::DeltaTable,
+        log_store: Arc<dyn crate::logstore::LogStore>,
+        files: impl IntoIterator<Item = (Vec<u8>, crate::kernel::Add)>,
+    ) -> TestResult<SparkLegacyRebaseFixture> {
+        let store_url = log_store.root_url().clone();
+        let store = log_store.object_store();
+        let mut actions = Vec::new();
+        for (buffer, mut add) in files {
+            add.size = buffer.len() as i64;
+            store
+                .put(&Path::from(add.path.clone()), buffer.into())
+                .await?;
+            actions.push(crate::kernel::Action::Add(add));
+        }
+        crate::kernel::transaction::CommitBuilder::default()
+            .with_actions(actions)
+            .build(
+                Some(table.snapshot()?),
+                log_store.clone(),
+                crate::protocol::DeltaOperation::Write {
+                    mode: crate::protocol::SaveMode::Append,
+                    partition_by: None,
+                    predicate: None,
+                },
+            )
+            .await?;
+
+        let snapshot = Snapshot::try_new(&log_store, None).await?;
+        let provider = crate::delta_datafusion::table_provider::next::DeltaScan::builder()
+            .with_snapshot(snapshot.clone())
+            .with_log_store(log_store.clone())
+            .await?;
+        Ok(SparkLegacyRebaseFixture {
+            provider,
+            store_url,
+            store,
+            snapshot,
+            log_store,
+        })
+    }
+
+    async fn create_provider_fixture_table(
+        columns: Vec<crate::kernel::StructField>,
+        partition_columns: &[&str],
+    ) -> TestResult<(crate::DeltaTable, Arc<dyn crate::logstore::LogStore>)> {
+        let store_url = Url::parse("memory:///")?;
+        let log_store =
+            crate::logstore::logstore_for(&store_url, crate::logstore::StorageConfig::default())?;
+        let mut builder = crate::operations::create::CreateBuilder::new()
+            .with_log_store(log_store.clone())
+            .with_columns(columns);
+        if !partition_columns.is_empty() {
+            builder = builder.with_partition_columns(partition_columns.iter().copied());
+        }
+        Ok((builder.await?, log_store))
+    }
+
+    const REBASE_TEST_RAW_DAYS: [i32; 3] = [-719_164, -171_655, -141_428];
+    const REBASE_TEST_CORRECTED_DAYS: [i32; 3] = [-719_162, -171_664, -141_438];
+    const REBASE_TEST_MICROS_PER_DAY: i64 = 86_400_000_000;
+
+    #[derive(Clone, Copy)]
+    struct PhysicalTemporalFile<'a> {
+        version: &'a str,
+        timezone: &'a str,
+        legacy_datetime: bool,
+        legacy_int96: bool,
+        created_by: Option<&'a str>,
+        date_days: [i32; 3],
+        int96_micros: [i64; 3],
+        adjusted_micros: Option<[i64; 3]>,
+        ntz_micros: [i64; 3],
+    }
+
+    fn micros(days: [i32; 3]) -> [i64; 3] {
+        days.map(|day| i64::from(day) * REBASE_TEST_MICROS_PER_DAY)
+    }
+
+    fn int96_from_micros(micros: i64) -> Int96 {
+        let day = micros.div_euclid(REBASE_TEST_MICROS_PER_DAY);
+        let nanos = micros.rem_euclid(REBASE_TEST_MICROS_PER_DAY) * 1_000;
+        let mut value = Int96::new();
+        value.set_data(nanos as u32, (nanos >> 32) as u32, (day + 2_440_588) as u32);
+        value
+    }
+
+    fn write_physical_temporal_file(config: PhysicalTemporalFile<'_>) -> TestResult<Vec<u8>> {
+        let adjusted = config
+            .adjusted_micros
+            .is_some()
+            .then_some("REQUIRED INT64 adjusted_ts (TIMESTAMP(MICROS,true));")
+            .unwrap_or_default();
+        let schema = Arc::new(parse_message_type(&format!(
+            "message spark_temporal {{
+                REQUIRED INT32 d (DATE);
+                REQUIRED INT96 int96_ts;
+                {adjusted}
+                REQUIRED INT64 ntz (TIMESTAMP(MICROS,false));
+            }}"
+        ))?);
+        let mut metadata = vec![
+            KeyValue::new(
+                "org.apache.spark.version".into(),
+                Some(config.version.into()),
+            ),
+            KeyValue::new(
+                "org.apache.spark.timeZone".into(),
+                Some(config.timezone.into()),
+            ),
+        ];
+        if config.legacy_datetime {
+            metadata.push(KeyValue::new(
+                "org.apache.spark.legacyDateTime".into(),
+                Some("".into()),
+            ));
+        }
+        if config.legacy_int96 {
+            metadata.push(KeyValue::new(
+                "org.apache.spark.legacyINT96".into(),
+                Some("".into()),
+            ));
+        }
+        let mut properties = WriterProperties::builder()
+            .set_key_value_metadata(Some(metadata))
+            .set_statistics_enabled(EnabledStatistics::Page)
+            .set_bloom_filter_enabled(true);
+        if let Some(created_by) = config.created_by {
+            properties = properties.set_created_by(created_by.into());
+        }
+        let mut buffer = Vec::new();
+        let mut writer =
+            SerializedFileWriter::new(&mut buffer, schema, Arc::new(properties.build()))?;
+        let mut row_group = writer.next_row_group()?;
+
+        let mut column = row_group.next_column()?.expect("DATE column");
+        column
+            .typed::<Int32Type>()
+            .write_batch(&config.date_days, None, None)?;
+        column.close()?;
+
+        let mut column = row_group.next_column()?.expect("INT96 column");
+        let int96 = config.int96_micros.map(int96_from_micros);
+        column
+            .typed::<Int96Type>()
+            .write_batch(&int96, None, None)?;
+        column.close()?;
+
+        if let Some(adjusted) = config.adjusted_micros {
+            let mut column = row_group.next_column()?.expect("adjusted timestamp column");
+            column
+                .typed::<Int64Type>()
+                .write_batch(&adjusted, None, None)?;
+            column.close()?;
+        }
+
+        let mut column = row_group.next_column()?.expect("NTZ column");
+        column
+            .typed::<Int64Type>()
+            .write_batch(&config.ntz_micros, None, None)?;
+        column.close()?;
+        assert!(row_group.next_column()?.is_none());
+        row_group.close()?;
+        writer.close()?;
+        Ok(buffer)
+    }
+
+    async fn physical_temporal_fixture(
+        config: PhysicalTemporalFile<'_>,
+    ) -> TestResult<SparkLegacyRebaseFixture> {
+        let mut columns = vec![
+            crate::kernel::StructField::new(
+                "d",
+                crate::kernel::DataType::Primitive(crate::kernel::PrimitiveType::Date),
+                false,
+            ),
+            crate::kernel::StructField::new(
+                "int96_ts",
+                crate::kernel::DataType::Primitive(crate::kernel::PrimitiveType::Timestamp),
+                false,
+            ),
+        ];
+        if config.adjusted_micros.is_some() {
+            columns.push(crate::kernel::StructField::new(
+                "adjusted_ts",
+                crate::kernel::DataType::Primitive(crate::kernel::PrimitiveType::Timestamp),
+                false,
+            ));
+        }
+        columns.push(crate::kernel::StructField::new(
+            "ntz",
+            crate::kernel::DataType::Primitive(crate::kernel::PrimitiveType::TimestampNtz),
+            false,
+        ));
+        let (table, log_store) = create_provider_fixture_table(columns, &[]).await?;
+        let buffer = write_physical_temporal_file(config)?;
+        upload_commit_provider_fixture(
+            &table,
+            log_store,
+            [(
+                buffer,
+                crate::kernel::Add {
+                    path: "physical.parquet".into(),
+                    data_change: true,
+                    ..Default::default()
+                },
+            )],
+        )
+        .await
+    }
+
+    async fn physical_temporal_batch(config: PhysicalTemporalFile<'_>) -> TestResult<RecordBatch> {
+        let fixture = physical_temporal_fixture(config).await?;
+        let session = fixture.session(&Default::default())?;
+        let batches = session
+            .sql("SELECT * FROM legacy_rebase ORDER BY d")
+            .await?
+            .collect()
+            .await?;
+        Ok(arrow::compute::concat_batches(
+            &batches[0].schema(),
+            &batches,
+        )?)
+    }
+
+    fn date_values(batch: &RecordBatch) -> Vec<Option<i32>> {
+        batch
+            .column_by_name("d")
+            .unwrap()
+            .as_primitive::<arrow::datatypes::Date32Type>()
+            .iter()
+            .collect()
+    }
+
+    fn timestamp_values(batch: &RecordBatch, name: &str) -> Vec<Option<i64>> {
+        batch
+            .column_by_name(name)
+            .unwrap()
+            .as_primitive::<arrow::datatypes::TimestampMicrosecondType>()
+            .iter()
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn test_physical_type_routes_datetime_marker_away_from_int96_and_ntz() -> TestResult {
+        let corrected_micros = micros(REBASE_TEST_CORRECTED_DAYS);
+        let config = PhysicalTemporalFile {
+            version: "4.2.0",
+            timezone: "Etc/UTC",
+            legacy_datetime: true,
+            legacy_int96: false,
+            created_by: None,
+            date_days: REBASE_TEST_RAW_DAYS,
+            int96_micros: corrected_micros,
+            adjusted_micros: None,
+            ntz_micros: corrected_micros,
+        };
+        let batch = physical_temporal_batch(config).await?;
+        assert_eq!(date_values(&batch), REBASE_TEST_CORRECTED_DAYS.map(Some));
+        assert_eq!(
+            timestamp_values(&batch, "int96_ts"),
+            corrected_micros.map(Some)
+        );
+        assert_eq!(timestamp_values(&batch, "ntz"), corrected_micros.map(Some));
+
+        let fixture = physical_temporal_fixture(config).await?;
+        let session = fixture.session(&Default::default())?;
+        let filtered = session
+            .sql("SELECT d FROM legacy_rebase WHERE d = DATE '0001-01-01'")
+            .await?
+            .collect()
+            .await?;
+        assert_eq!(
+            filtered.iter().map(RecordBatch::num_rows).sum::<usize>(),
+            1,
+            "raw LEGACY DATE pruning dropped the rebased match"
+        );
+
+        // Spark never consults `created_by` for calendar policy. The real Databricks writer string
+        // must therefore produce byte-for-byte identical logical results.
+        let photon = physical_temporal_batch(PhysicalTemporalFile {
+            created_by: Some("parquet-mr compatible Photon version 0.2 (build 19.15)"),
+            ..config
+        })
+        .await?;
+        assert_eq!(photon, batch);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_spark_legacy_rebase_opt_out_preserves_raw_values() -> TestResult {
+        let corrected_micros = micros(REBASE_TEST_CORRECTED_DAYS);
+        let config = PhysicalTemporalFile {
+            version: "4.2.0",
+            timezone: "Etc/UTC",
+            legacy_datetime: true,
+            legacy_int96: false,
+            created_by: None,
+            date_days: REBASE_TEST_RAW_DAYS,
+            int96_micros: corrected_micros,
+            adjusted_micros: Some(micros(REBASE_TEST_RAW_DAYS)),
+            ntz_micros: corrected_micros,
+        };
+        let fixture = physical_temporal_fixture(config).await?;
+        let provider = crate::delta_datafusion::table_provider::next::DeltaScan::new(
+            fixture.snapshot.clone(),
+            DeltaScanConfig::new().with_spark_legacy_datetime_rebase(false),
+        )?
+        .with_log_store(fixture.log_store.clone());
+        let session = Arc::new(
+            crate::delta_datafusion::session::DeltaSessionContext::new_with_session_overrides(
+                &Default::default(),
+            )?
+            .into_inner(),
+        );
+        session
+            .runtime_env()
+            .register_object_store(&fixture.store_url, Arc::clone(&fixture.store));
+        session.register_table("legacy_rebase", Arc::new(provider))?;
+        let batches = session
+            .sql("SELECT d, adjusted_ts FROM legacy_rebase ORDER BY d")
+            .await?
+            .collect()
+            .await?;
+        let batch = arrow::compute::concat_batches(&batches[0].schema(), &batches)?;
+        assert_eq!(
+            date_values(&batch),
+            REBASE_TEST_RAW_DAYS.map(Some),
+            "opt-out must expose raw hybrid DATE values"
+        );
+        assert_eq!(
+            timestamp_values(&batch, "adjusted_ts"),
+            micros(REBASE_TEST_RAW_DAYS).map(Some),
+            "opt-out must expose raw hybrid timestamp values"
+        );
+        Ok(())
+    }
+
+    fn parquet_source_predicates(
+        plan: &Arc<dyn ExecutionPlan>,
+        found: &mut Vec<(Vec<String>, bool)>,
+    ) {
+        if let Some(source) = plan.downcast_ref::<DataSourceExec>()
+            && let Some((config, parquet)) = source.downcast_to_file_source::<ParquetSource>()
+        {
+            let paths = config
+                .file_groups
+                .iter()
+                .flat_map(|group| group.iter())
+                .map(|file| file.object_meta.location.to_string())
+                .collect();
+            found.push((paths, parquet.filter().is_some()));
+        }
+        for child in plan.children() {
+            parquet_source_predicates(child, found);
+        }
+    }
+
+    #[tokio::test]
+    async fn test_rebase_footer_reads_remain_lazy_after_runtime_file_filter() -> TestResult {
+        use crate::test_utils::object_store::{
+            RecordedObjectStoreOperation, RecordedPathKind, drain_recorded_object_store_operations,
+            recording_log_store,
+        };
+
+        let corrected_micros = micros(REBASE_TEST_CORRECTED_DAYS);
+        let fixture = physical_temporal_fixture(PhysicalTemporalFile {
+            version: "4.2.0",
+            timezone: "Etc/UTC",
+            legacy_datetime: true,
+            legacy_int96: false,
+            created_by: None,
+            date_days: REBASE_TEST_RAW_DAYS,
+            int96_micros: corrected_micros,
+            adjusted_micros: None,
+            ntz_micros: corrected_micros,
+        })
+        .await?;
+        let (recording_log_store, mut operations) =
+            recording_log_store(Arc::clone(&fixture.log_store));
+        let predicates = Arc::new(std::sync::OnceLock::new());
+        let provider = crate::delta_datafusion::table_provider::next::DeltaScan::builder()
+            .with_snapshot(fixture.snapshot.clone())
+            .with_log_store(Arc::clone(&recording_log_store))
+            .with_runtime_file_filter(Arc::clone(&predicates))
+            .await?;
+        let session =
+            Arc::new(crate::delta_datafusion::session::DeltaSessionContext::new().into_inner());
+        session
+            .runtime_env()
+            .register_object_store(&fixture.store_url, recording_log_store.object_store());
+
+        // A temporal projection without a Parquet predicate must not classify files eagerly.
+        let plan = provider.scan(&session.state(), None, &[], None).await?;
+        let planning_operations = drain_recorded_object_store_operations(&mut operations).await;
+        assert!(
+            !planning_operations.iter().any(|operation| matches!(
+                operation,
+                RecordedObjectStoreOperation::Get(RecordedPathKind::Data | RecordedPathKind::Other)
+                    | RecordedObjectStoreOperation::GetOpts(
+                        RecordedPathKind::Data | RecordedPathKind::Other
+                    )
+                    | RecordedObjectStoreOperation::GetRange(
+                        RecordedPathKind::Data | RecordedPathKind::Other,
+                        _
+                    )
+                    | RecordedObjectStoreOperation::GetRanges(
+                        RecordedPathKind::Data | RecordedPathKind::Other,
+                        _
+                    )
+                    | RecordedObjectStoreOperation::Head(
+                        RecordedPathKind::Data | RecordedPathKind::Other
+                    )
+            )),
+            "planning without a temporal predicate read a data footer: {planning_operations:?}"
+        );
+
+        // Predicate adaptation happens only after DataFusion opens each file and loads its
+        // physical schema. Planning a temporal predicate must therefore remain data-I/O free.
+        let temporal_provider = crate::delta_datafusion::table_provider::next::DeltaScan::builder()
+            .with_snapshot(fixture.snapshot.clone())
+            .with_log_store(Arc::clone(&recording_log_store))
+            .await?;
+        let temporal_filter = col("d").eq(lit(ScalarValue::Date32(Some(-719_162))));
+        let _temporal_plan = temporal_provider
+            .scan(&session.state(), None, &[temporal_filter], None)
+            .await?;
+        let temporal_planning_operations =
+            drain_recorded_object_store_operations(&mut operations).await;
+        assert!(
+            !temporal_planning_operations
+                .iter()
+                .any(|operation| matches!(
+                    operation,
+                    RecordedObjectStoreOperation::Get(
+                        RecordedPathKind::Data | RecordedPathKind::Other
+                    ) | RecordedObjectStoreOperation::GetOpts(
+                        RecordedPathKind::Data | RecordedPathKind::Other
+                    ) | RecordedObjectStoreOperation::GetRange(
+                        RecordedPathKind::Data | RecordedPathKind::Other,
+                        _
+                    ) | RecordedObjectStoreOperation::GetRanges(
+                        RecordedPathKind::Data | RecordedPathKind::Other,
+                        _
+                    ) | RecordedObjectStoreOperation::Head(
+                        RecordedPathKind::Data | RecordedPathKind::Other
+                    )
+                )),
+            "planning with a temporal predicate read a data footer: {temporal_planning_operations:?}"
+        );
+
+        // The runtime filter runs before the Parquet readers are opened, so skipped files do not
+        // pay even the lazy footer-classification read.
+        predicates
+            .set(vec![datafusion::prelude::lit(false)])
+            .unwrap();
+        let batches = collect(plan, session.task_ctx()).await?;
+        assert_eq!(batches.iter().map(RecordBatch::num_rows).sum::<usize>(), 0);
+        let execution_operations = drain_recorded_object_store_operations(&mut operations).await;
+        assert!(
+            !execution_operations.iter().any(|operation| matches!(
+                operation,
+                RecordedObjectStoreOperation::Get(RecordedPathKind::Data | RecordedPathKind::Other)
+                    | RecordedObjectStoreOperation::GetOpts(
+                        RecordedPathKind::Data | RecordedPathKind::Other
+                    )
+                    | RecordedObjectStoreOperation::GetRange(
+                        RecordedPathKind::Data | RecordedPathKind::Other,
+                        _
+                    )
+                    | RecordedObjectStoreOperation::GetRanges(
+                        RecordedPathKind::Data | RecordedPathKind::Other,
+                        _
+                    )
+                    | RecordedObjectStoreOperation::Head(
+                        RecordedPathKind::Data | RecordedPathKind::Other
+                    )
+            )),
+            "runtime-skipped files were opened for rebasing: {execution_operations:?}"
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_rebase_node_keeps_topk_dynamic_filter_and_limit_at_parquet_source() -> TestResult
+    {
+        let mut table = open_fs_path("../test/tests/data/all_primitive_types");
+        table.load().await?;
+        let session = Arc::new(create_session().into_inner());
+        session.register_table("typed", table.table_provider().await?)?;
+
+        let topk = session
+            .sql("SELECT * FROM typed ORDER BY int64 LIMIT 2")
+            .await?
+            .create_physical_plan()
+            .await?;
+        assert!(
+            rebase_adapter_installed(&topk),
+            "TopK plan must exercise the rebase adapter"
+        );
+        let mut predicates = Vec::new();
+        parquet_source_predicates(&topk, &mut predicates);
+        assert_eq!(predicates.len(), 1);
+        assert!(
+            predicates[0].1,
+            "TopK dynamic filter did not reach the Parquet source: {}",
+            datafusion::physical_plan::displayable(topk.as_ref()).indent(true)
+        );
+
+        let limited = session
+            .sql("SELECT * FROM typed LIMIT 2")
+            .await?
+            .create_physical_plan()
+            .await?;
+        assert!(
+            rebase_adapter_installed(&limited),
+            "LIMIT plan must exercise the rebase adapter"
+        );
+        let mut source_limits = Vec::new();
+        limited.apply(|node| {
+            if let Some(source) = node.downcast_ref::<DataSourceExec>()
+                && let Some((config, _)) = source.downcast_to_file_source::<ParquetSource>()
+            {
+                source_limits.push(config.limit);
+            }
+            Ok(datafusion::common::tree_node::TreeNodeRecursion::Continue)
+        })?;
+        assert_eq!(source_limits, vec![Some(2)]);
+        Ok(())
     }
 
     fn memory_log_store(store: Arc<dyn ObjectStore>, path: &str) -> LogStoreRef {
@@ -1415,6 +2079,22 @@ mod tests {
         assert!(TableObjectStore::try_new(first.as_ref(), &session)?.is_some());
         assert!(TableObjectStore::try_new(unregistered.as_ref(), &session)?.is_none());
         Ok(())
+    }
+
+    /// Whether any Parquet scan in `plan` converts Spark LEGACY values through the rebase-aware
+    /// expression adapter.
+    fn rebase_adapter_installed(plan: &Arc<dyn ExecutionPlan>) -> bool {
+        let mut installed = false;
+        let _ = plan.apply(|node| {
+            if let Some(source) = node.downcast_ref::<DataSourceExec>()
+                && let Some((config, _)) = source.downcast_to_file_source::<ParquetSource>()
+            {
+                installed |= format!("{:?}", config.expr_adapter_factory)
+                    .contains("RebaseAwarePhysicalExprAdapterFactory");
+            }
+            Ok(datafusion::common::tree_node::TreeNodeRecursion::Continue)
+        });
+        installed
     }
 
     #[test]

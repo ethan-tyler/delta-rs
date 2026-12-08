@@ -18,7 +18,7 @@ use arrow_schema::{DataType, FieldRef, Schema, SchemaRef};
 use parquet::{
     arrow::parquet_to_arrow_schema,
     basic::{ConvertedType, LogicalType, TimeUnit as ParquetTimeUnit, Type as ParquetPhysicalType},
-    file::metadata::{KeyValue, ParquetMetaData},
+    file::metadata::{KeyValue, ParquetMetaData, ParquetMetaDataBuilder},
 };
 
 const SPARK_VERSION_KEY: &str = "org.apache.spark.version";
@@ -58,6 +58,19 @@ impl DateTimeRebaseSpec {
             .chain(&self.legacy_int96_leaves)
             .any(|leaf| leaf.0.starts_with(&path.0))
     }
+
+    fn legacy_root_columns(&self) -> HashSet<String> {
+        // Descriptor paths and adapter expressions both use physical names. A contradictory file
+        // that reuses a column-mapping field ID under an unexpected physical name cannot be
+        // matched by ID here; the wrapped Delta adapter rejects or null-fills that schema rather
+        // than letting this pruning set silently reinterpret the leaf.
+        self.legacy_date_leaves
+            .iter()
+            .chain(&self.legacy_adjusted_timestamp_leaves)
+            .chain(&self.legacy_int96_leaves)
+            .filter_map(|leaf| leaf.0.first().cloned())
+            .collect()
+    }
 }
 
 #[derive(Clone, Debug, Eq, Hash, PartialEq)]
@@ -92,6 +105,15 @@ struct PhysicalLeaf {
 enum LegacyTimestampMode {
     Utc,
     Zone(String),
+}
+
+/// Determine whether a Parquet file needs legacy rebasing according to Spark's footer rules.
+pub(crate) fn datetime_rebase_mode(
+    metadata: &ParquetMetaData,
+    read_schema: &Schema,
+    session_timezone: Option<&str>,
+) -> DeltaResult<Option<DateTimeRebaseSpec>> {
+    datetime_rebase_mode_impl(metadata, read_schema, session_timezone, true)
 }
 
 /// Classify a raw Parquet file when no Delta target schema is available. A timezone-less Arrow
@@ -912,6 +934,1827 @@ fn rebase_error(message: impl Into<String>) -> DeltaTableError {
     DeltaTableError::Generic(message.into())
 }
 
+#[cfg(feature = "datafusion")]
+mod datafusion_layer {
+    use std::{
+        cell::RefCell,
+        fmt::{self, Debug},
+        hash::{Hash, Hasher},
+        ops::Range,
+        sync::{
+            LazyLock, Mutex, Weak,
+            atomic::{AtomicU8, AtomicU64, AtomicUsize, Ordering},
+        },
+    };
+
+    use bytes::Bytes;
+    use dashmap::DashMap;
+    use datafusion::{
+        common::{
+            DataFusionError, Result, ScalarValue,
+            tree_node::{Transformed, TreeNode, TreeNodeRecursion},
+        },
+        datasource::physical_plan::ParquetFileReaderFactory,
+        execution::{SendableRecordBatchStream, TaskContext},
+        logical_expr::ColumnarValue,
+        physical_expr::{PhysicalExpr, expressions::Column},
+        physical_plan::{
+            DisplayAs, DisplayFormatType, ExecutionPlan, PlanProperties, Statistics,
+            execution_plan::{CardinalityEffect, LimitBehavior},
+            filter_pushdown::{FilterDescription, FilterPushdownPhase},
+            statistics::{ChildStats, StatisticsArgs},
+        },
+    };
+    use datafusion_datasource::PartitionedFile;
+    use datafusion_physical_expr_adapter::{PhysicalExprAdapter, PhysicalExprAdapterFactory};
+    use futures::{FutureExt as _, future::BoxFuture};
+    use parquet::{
+        arrow::{arrow_reader::ArrowReaderOptions, async_reader::AsyncFileReader},
+        errors::ParquetError,
+    };
+
+    use super::*;
+
+    /// Who converts the decoded values of the files of a source.
+    #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+    pub(crate) enum RebaseClaim {
+        /// The file's expression adapter wraps the columns that DataFusion decodes.
+        Adapter,
+        /// The consumer converts the decoded batches itself. The Parquet source cannot, because a
+        /// scan with virtual columns (deletion vectors) drops the schema metadata that carries the
+        /// internal file key.
+        Decoded,
+    }
+
+    #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+    pub(crate) enum CoverageState {
+        /// Nobody has taken responsibility for converting this file yet.
+        Pending,
+        /// The file's expression adapter wraps its LEGACY columns.
+        Adapter,
+        /// The scan stream converts the decoded batches of this file.
+        Dv,
+    }
+
+    impl CoverageState {
+        const fn code(self) -> u8 {
+            match self {
+                Self::Pending => 0,
+                Self::Adapter => 1,
+                Self::Dv => 2,
+            }
+        }
+
+        fn from_code(code: u8) -> Self {
+            match code {
+                1 => Self::Adapter,
+                2 => Self::Dv,
+                _ => Self::Pending,
+            }
+        }
+    }
+
+    /// Proof that one open of a Parquet file will be converted. The reader creates it when it loads
+    /// the footer, registers it with the [`CoverageTracker`] of the execution that opened the file,
+    /// and whoever converts the file claims it. A LEGACY file whose token is still `Pending` when
+    /// its data is read, or when its stream ends, was about to be returned raw: that is an
+    /// execution error instead.
+    ///
+    /// Every open has a token of its own, identified by `open_id`. Nothing is shared between two
+    /// opens of the same file, whether they belong to two executions of one plan or run at once.
+    ///
+    /// `spec` is `None` for a file with nothing to convert: a footer with legacy markers but no
+    /// LEGACY leaf, or, for a source whose consumer converts, an unmarked file.
+    #[derive(Debug)]
+    pub(crate) struct RebaseCoverage {
+        spec: Option<Arc<DateTimeRebaseSpec>>,
+        file_key: String,
+        /// Which open of a file this is, counted over the whole process.
+        open_id: usize,
+        /// The run of the tracker that this open belongs to.
+        generation: u64,
+        /// The reader factory (one per Parquet source) and the execution partition that opened it.
+        source_id: usize,
+        partition_index: usize,
+        claim: RebaseClaim,
+        state: AtomicU8,
+    }
+
+    /// The open tokens, by open id, so that an expression adapter can find the token of the open
+    /// it is created for from the key in its schema. It holds no token alive: a token leaves the
+    /// index when its last owner drops it.
+    static OPEN_INDEX: LazyLock<DashMap<usize, Weak<RebaseCoverage>>> = LazyLock::new(DashMap::new);
+
+    impl Drop for RebaseCoverage {
+        fn drop(&mut self) {
+            OPEN_INDEX.remove(&self.open_id);
+        }
+    }
+
+    impl RebaseCoverage {
+        fn new(
+            spec: Option<Arc<DateTimeRebaseSpec>>,
+            file_key: String,
+            tracker: &CoverageTracker,
+            source_id: usize,
+            partition_index: usize,
+            claim: RebaseClaim,
+        ) -> Arc<Self> {
+            let open_id = NEXT_OPEN_ID.fetch_add(1, Ordering::AcqRel);
+            let token = Arc::new(Self {
+                spec,
+                file_key,
+                open_id,
+                generation: tracker.generation,
+                source_id,
+                partition_index,
+                claim,
+                state: AtomicU8::new(CoverageState::Pending.code()),
+            });
+            OPEN_INDEX.insert(open_id, Arc::downgrade(&token));
+            token
+        }
+
+        pub(crate) fn spec(&self) -> Option<&Arc<DateTimeRebaseSpec>> {
+            self.spec.as_ref()
+        }
+
+        pub(crate) fn state(&self) -> CoverageState {
+            CoverageState::from_code(self.state.load(Ordering::Acquire))
+        }
+
+        fn claim_state(&self, state: CoverageState) {
+            let _ = self.state.compare_exchange(
+                CoverageState::Pending.code(),
+                state.code(),
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            );
+        }
+
+        /// The file's expression adapter takes responsibility for the conversion.
+        fn claim_for_adapter(&self) {
+            self.claim_state(CoverageState::Adapter);
+        }
+
+        /// The scan stream takes responsibility for the conversion, and is about to do it.
+        pub(crate) fn claim_for_decoded_batches(&self) {
+            self.claim_state(CoverageState::Dv);
+        }
+
+        /// Fail unless a LEGACY file has been claimed.
+        pub(crate) fn ensure_claimed(&self) -> Result<()> {
+            if self.spec.is_some() && self.state() == CoverageState::Pending {
+                return Err(DataFusionError::Execution(format!(
+                    "Spark LEGACY file '{}' (open {}, source {}, partition {}, run {}) would be \
+                     returned without calendar rebasing: no {} took responsibility for converting it",
+                    self.file_key,
+                    self.open_id,
+                    self.source_id,
+                    self.partition_index,
+                    self.generation,
+                    match self.claim {
+                        RebaseClaim::Adapter => "expression adapter",
+                        RebaseClaim::Decoded => "scan stream",
+                    }
+                )));
+            }
+            Ok(())
+        }
+    }
+
+    /// What one run of one stream knows about the files it opened. Every execution of every
+    /// partition of a scan has a tracker of its own, so no stream can see, claim, or be failed by
+    /// the opens of another run, however the runs overlap.
+    ///
+    /// A tracker is created before the child plan is executed (`generation` is taken then), made
+    /// current for the synchronous calls into the child (see [`CoverageTracker::scoped`]), and
+    /// binds the readers that the child creates during those calls: the reader factory reads it
+    /// when DataFusion creates the reader of a file.
+    #[derive(Debug)]
+    pub(crate) struct CoverageTracker {
+        generation: u64,
+        /// Opens whose adapter is to claim them. Claimed tokens are dropped from here lazily.
+        adapter_opens: Mutex<Vec<Arc<RebaseCoverage>>>,
+        /// Opens whose consumer converts, by file key, for the consumer to look up.
+        decoded_opens: Mutex<HashMap<String, Vec<Arc<RebaseCoverage>>>>,
+    }
+
+    thread_local! {
+        static CURRENT_TRACKER: RefCell<Option<Arc<CoverageTracker>>> = const { RefCell::new(None) };
+    }
+
+    static NEXT_GENERATION: AtomicU64 = AtomicU64::new(0);
+
+    impl CoverageTracker {
+        pub(crate) fn new() -> Arc<Self> {
+            Arc::new(Self {
+                generation: NEXT_GENERATION.fetch_add(1, Ordering::AcqRel),
+                adapter_opens: Mutex::new(Vec::new()),
+                decoded_opens: Mutex::new(HashMap::new()),
+            })
+        }
+
+        /// The tracker that is current while this thread runs a call made through
+        /// [`Self::scoped`].
+        fn current() -> Option<Arc<Self>> {
+            CURRENT_TRACKER.with(|current| current.borrow().clone())
+        }
+
+        /// Run `f`, a synchronous call into the child plan, with this tracker current. The
+        /// previous one is restored afterwards, also on a panic.
+        fn scoped<T>(self: &Arc<Self>, f: impl FnOnce() -> T) -> T {
+            struct Restore(Option<Arc<CoverageTracker>>);
+            impl Drop for Restore {
+                fn drop(&mut self) {
+                    let previous = self.0.take();
+                    CURRENT_TRACKER.with(|current| *current.borrow_mut() = previous);
+                }
+            }
+            let previous = CURRENT_TRACKER.with(|current| current.replace(Some(Arc::clone(self))));
+            let _restore = Restore(previous);
+            f()
+        }
+
+        fn register(&self, token: &Arc<RebaseCoverage>) {
+            match token.claim {
+                RebaseClaim::Adapter => {
+                    let mut opens = self
+                        .adapter_opens
+                        .lock()
+                        .expect("coverage tracker poisoned");
+                    if opens.len() >= 64 {
+                        opens.retain(|open| open.state() == CoverageState::Pending);
+                    }
+                    opens.push(Arc::clone(token));
+                }
+                RebaseClaim::Decoded => self
+                    .decoded_opens
+                    .lock()
+                    .expect("coverage tracker poisoned")
+                    .entry(token.file_key.clone())
+                    .or_default()
+                    .push(Arc::clone(token)),
+            }
+        }
+
+        /// The token of the open that produced the rows of `file_key` in this run, for a consumer
+        /// that converts them. A file with no open in this run, or with two, is an error.
+        pub(crate) fn decoded_open(&self, file_key: &str) -> Result<Arc<RebaseCoverage>> {
+            let opens = self
+                .decoded_opens
+                .lock()
+                .expect("coverage tracker poisoned");
+            match opens.get(file_key).map(Vec::as_slice) {
+                Some([token]) => Ok(Arc::clone(token)),
+                Some([]) | None => Err(DataFusionError::Execution(format!(
+                    "rows of file '{file_key}' reached a scan stream that converts Spark LEGACY \
+                     values, but this run has no record of opening the file (run {})",
+                    self.generation
+                ))),
+                Some(more) => Err(DataFusionError::Execution(format!(
+                    "file '{file_key}' was opened {} times in one run ({}): its rows cannot be \
+                     matched to one conversion",
+                    more.len(),
+                    self.generation
+                ))),
+            }
+        }
+
+        /// The completion check of a stream that has run to its natural end: every open of this
+        /// run whose adapter was to convert the file must have been claimed. Every file the stream
+        /// opened has then run through its adapter stage, so a token that is still `Pending` is a
+        /// file that was opened and not converted, possibly pruned with its raw statistics so that
+        /// no row and no byte was ever returned.
+        fn ensure_adapter_claims(&self) -> Result<()> {
+            let opens = self
+                .adapter_opens
+                .lock()
+                .expect("coverage tracker poisoned");
+            opens.iter().try_for_each(|token| token.ensure_claimed())
+        }
+    }
+
+    /// The tokens a test has seen created, to show that readers are really bound to trackers.
+    #[cfg(test)]
+    pub(crate) static TRACKED_OPENS: AtomicUsize = AtomicUsize::new(0);
+
+    /// A stream whose files' tokens are tracked, and that checks them at its natural end.
+    ///
+    /// What counts as a violation: the stream is exhausted (it returned its last batch and then
+    /// ended on its own), and a token of its own run, created for an adapter to claim, is still
+    /// `Pending`. An exhausted stream has finished every open it started, so the adapter of each
+    /// has had its turn.
+    ///
+    /// What does not: a stream that is dropped before its end (cancellation, LIMIT or TopK above
+    /// it, an abandoned concurrent run), whatever its opens were doing; a stream that ended
+    /// because the limit that was pushed into its source was reached, which can leave opens that
+    /// were planned and not finished; opens that were dropped before the footer was loaded, which
+    /// have no token; and any other run, because its tokens are in its own tracker.
+    struct CoverageStream {
+        inner: SendableRecordBatchStream,
+        tracker: Arc<CoverageTracker>,
+        fetch: Option<usize>,
+        rows: usize,
+        finished: bool,
+    }
+
+    impl futures::Stream for CoverageStream {
+        type Item = Result<RecordBatch>;
+
+        fn poll_next(
+            mut self: std::pin::Pin<&mut Self>,
+            cx: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<Option<Self::Item>> {
+            use std::task::Poll;
+            if self.finished {
+                return Poll::Ready(None);
+            }
+            let this = &mut *self;
+            let tracker = Arc::clone(&this.tracker);
+            match tracker.scoped(|| this.inner.as_mut().poll_next(cx)) {
+                Poll::Ready(Some(Ok(batch))) => {
+                    this.rows += batch.num_rows();
+                    Poll::Ready(Some(Ok(batch)))
+                }
+                Poll::Ready(None) => {
+                    this.finished = true;
+                    let limit_reached = this.fetch.is_some_and(|fetch| this.rows >= fetch);
+                    if limit_reached {
+                        return Poll::Ready(None);
+                    }
+                    match this.tracker.ensure_adapter_claims() {
+                        Ok(()) => Poll::Ready(None),
+                        Err(err) => Poll::Ready(Some(Err(err))),
+                    }
+                }
+                other => other,
+            }
+        }
+    }
+
+    impl datafusion::execution::RecordBatchStream for CoverageStream {
+        fn schema(&self) -> SchemaRef {
+            self.inner.schema()
+        }
+    }
+
+    /// A transparent plan node above one Parquet scan. It makes a [`CoverageTracker`] for each
+    /// execution of each partition of the scan, binds the readers that the scan creates to it, and
+    /// runs the completion check when the partition's stream ends (see [`CoverageStream`]).
+    ///
+    /// It must sit directly on the scan: only the calls that it makes into the scan are scoped, so
+    /// a repartition between them would run the scan, and create its readers, in other tasks. It
+    /// therefore declines to benefit from a repartitioned input, and the optimizer puts the
+    /// repartition above it.
+    ///
+    /// Everything else passes through: the schema, partitioning and ordering of the scan,
+    /// statistics, filter pushdown, and a limit, which it moves to the scan.
+    #[derive(Debug)]
+    pub(crate) struct RebaseCoverageExec {
+        input: Arc<dyn ExecutionPlan>,
+    }
+
+    impl RebaseCoverageExec {
+        pub(crate) fn new(input: Arc<dyn ExecutionPlan>) -> Self {
+            Self { input }
+        }
+
+        pub(crate) fn input(&self) -> &Arc<dyn ExecutionPlan> {
+            &self.input
+        }
+    }
+
+    impl DisplayAs for RebaseCoverageExec {
+        fn fmt_as(&self, _t: DisplayFormatType, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            write!(f, "RebaseCoverageExec")
+        }
+    }
+
+    impl ExecutionPlan for RebaseCoverageExec {
+        fn name(&self) -> &'static str {
+            "RebaseCoverageExec"
+        }
+
+        fn properties(&self) -> &Arc<PlanProperties> {
+            self.input.properties()
+        }
+
+        fn children(&self) -> Vec<&Arc<dyn ExecutionPlan>> {
+            vec![&self.input]
+        }
+
+        fn with_new_children(
+            self: Arc<Self>,
+            mut children: Vec<Arc<dyn ExecutionPlan>>,
+        ) -> Result<Arc<dyn ExecutionPlan>> {
+            if children.len() != 1 {
+                return Err(DataFusionError::Internal(format!(
+                    "RebaseCoverageExec expected one child, got {}",
+                    children.len()
+                )));
+            }
+            Ok(Arc::new(Self::new(children.remove(0))))
+        }
+
+        fn execute(
+            &self,
+            partition: usize,
+            context: Arc<TaskContext>,
+        ) -> Result<SendableRecordBatchStream> {
+            // A scan whose consumer converts shares the tracker of that consumer's run; any other
+            // gets one of its own. Either way it is created, with its generation, before the child
+            // is executed.
+            let tracker = context
+                .session_config()
+                .get_extension::<CoverageTracker>()
+                .unwrap_or_else(CoverageTracker::new);
+            let inner = tracker.scoped(|| self.input.execute(partition, Arc::clone(&context)))?;
+            Ok(Box::pin(CoverageStream {
+                inner,
+                tracker,
+                fetch: self.input.fetch(),
+                rows: 0,
+                finished: false,
+            }))
+        }
+
+        fn cardinality_effect(&self) -> CardinalityEffect {
+            CardinalityEffect::Equal
+        }
+
+        fn maintains_input_order(&self) -> Vec<bool> {
+            vec![true]
+        }
+
+        fn benefits_from_input_partitioning(&self) -> Vec<bool> {
+            vec![false]
+        }
+
+        fn supports_limit_pushdown(&self) -> bool {
+            true
+        }
+
+        fn limit_behavior(&self) -> LimitBehavior {
+            LimitBehavior::MoveToInput
+        }
+
+        fn fetch(&self) -> Option<usize> {
+            self.input.fetch()
+        }
+
+        fn with_fetch(&self, limit: Option<usize>) -> Option<Arc<dyn ExecutionPlan>> {
+            self.input
+                .with_fetch(limit)
+                .map(|input| Arc::new(Self::new(input)) as Arc<dyn ExecutionPlan>)
+        }
+
+        fn child_stats_requests(&self, partition: Option<usize>) -> Vec<ChildStats> {
+            vec![ChildStats::At(partition)]
+        }
+
+        fn statistics_from_inputs(
+            &self,
+            input_stats: &[Arc<Statistics>],
+            _args: &StatisticsArgs,
+        ) -> Result<Arc<Statistics>> {
+            Ok(input_stats
+                .first()
+                .map(Arc::clone)
+                .unwrap_or_else(|| Arc::new(Statistics::new_unknown(self.schema().as_ref()))))
+        }
+
+        fn gather_filters_for_pushdown(
+            &self,
+            _phase: FilterPushdownPhase,
+            parent_filters: Vec<Arc<dyn PhysicalExpr>>,
+            _config: &datafusion::common::config::ConfigOptions,
+        ) -> Result<FilterDescription> {
+            FilterDescription::from_children(parent_filters, &self.children())
+        }
+
+        fn apply_expressions(
+            &self,
+            _f: &mut dyn FnMut(&Arc<dyn PhysicalExpr>) -> Result<TreeNodeRecursion>,
+        ) -> Result<TreeNodeRecursion> {
+            Ok(TreeNodeRecursion::Continue)
+        }
+    }
+
+    static NEXT_SOURCE_ID: AtomicUsize = AtomicUsize::new(0);
+    static NEXT_OPEN_ID: AtomicUsize = AtomicUsize::new(0);
+
+    pub(crate) const REBASE_FILE_KEY_METADATA: &str = "delta-rs.internal.sparkLegacyRebaseFileKey";
+
+    /// Per-file expression adapter that converts Spark LEGACY values where DataFusion decodes
+    /// them.
+    ///
+    /// The wrapped Delta adapter runs first and still handles field IDs, missing columns and
+    /// nested nullability, so column names below are the physical file names. For a file whose
+    /// footer marks LEGACY leaves, every remaining `Column` that reads such a root column is
+    /// wrapped in a [`LegacyRebaseExpr`]. Nothing else is touched, in particular no `Literal`:
+    /// DataFusion substitutes constants it derives from the Delta-log statistics, which are
+    /// logical already, in `prepare_open_file` before this adapter exists, so every value that
+    /// is decoded from the file is converted exactly once and no substituted constant is.
+    #[derive(Debug)]
+    pub(crate) struct RebaseAwarePhysicalExprAdapterFactory {
+        inner: Arc<dyn PhysicalExprAdapterFactory>,
+    }
+
+    impl RebaseAwarePhysicalExprAdapterFactory {
+        pub(crate) fn new(inner: Arc<dyn PhysicalExprAdapterFactory>) -> Self {
+            Self { inner }
+        }
+    }
+
+    impl PhysicalExprAdapterFactory for RebaseAwarePhysicalExprAdapterFactory {
+        fn create(
+            &self,
+            logical_file_schema: SchemaRef,
+            physical_file_schema: SchemaRef,
+        ) -> Result<Arc<dyn PhysicalExprAdapter>> {
+            let inner = self.inner.create(
+                Arc::clone(&logical_file_schema),
+                Arc::clone(&physical_file_schema),
+            )?;
+            let metadata = physical_file_schema.metadata();
+            // The reader publishes the descriptor-derived leaf spec before returning metadata.
+            // DataFusion copies this internal file key into the physical Arrow schema, including
+            // after INT96 coercion, so this path never infers INT96 from an Arrow timestamp type.
+            let mode = match metadata.get(REBASE_FILE_KEY_METADATA) {
+                Some(open_key) => {
+                    // The key names one open of one file: `<file key>#<open id>`.
+                    let coverage = open_key
+                        .rsplit_once('#')
+                        .and_then(|(file_key, open_id)| {
+                            let token = OPEN_INDEX
+                                .get(&open_id.parse::<usize>().ok()?)?
+                                .value()
+                                .upgrade()?;
+                            (token.file_key == file_key).then_some(token)
+                        })
+                        .ok_or_else(|| {
+                            DataFusionError::Execution(format!(
+                                "Spark LEGACY rebase file key '{open_key}' has no classified file"
+                            ))
+                        })?;
+                    coverage.claim_for_adapter();
+                    match coverage.spec() {
+                        Some(spec) => AdapterMode::Rebase(Arc::clone(spec)),
+                        None => AdapterMode::Unmarked,
+                    }
+                }
+                None => {
+                    // Without the key a LEGACY file could not be converted. A schema that still
+                    // carries the Spark LEGACY footer markers has lost it: fail loudly rather than
+                    // return raw values.
+                    if spark_footer_rebase_policy(
+                        metadata.get(SPARK_VERSION_KEY).map(String::as_str),
+                        metadata.contains_key(SPARK_LEGACY_DATETIME_KEY),
+                        metadata.contains_key(SPARK_LEGACY_INT96_KEY),
+                    )
+                    .is_some()
+                    {
+                        return Err(DataFusionError::Execution(
+                            "a schema with Spark LEGACY footer metadata lost the internal rebase \
+                             file key, so its values would not be converted"
+                                .into(),
+                        ));
+                    }
+                    AdapterMode::Unmarked
+                }
+            };
+            Ok(Arc::new(RebaseAwarePhysicalExprAdapter { inner, mode }))
+        }
+    }
+
+    /// Fault injection for tests: breaks the hand-over between the reader and the adapter.
+    #[cfg(test)]
+    #[derive(Clone, Copy, Debug)]
+    pub(crate) enum AdapterFault {
+        /// The adapter's schema lost the internal file key.
+        DropKey,
+        /// The adapter's schema names a file that no footer produced.
+        UnknownKey,
+        /// The scan has no rebase-aware adapter at all.
+        Bypass,
+    }
+
+    #[cfg(test)]
+    #[derive(Debug)]
+    struct FaultyAdapterFactory {
+        inner: Arc<dyn PhysicalExprAdapterFactory>,
+        fault: AdapterFault,
+        /// With `Some(n)` only the first `n` adapters of LEGACY files are broken.
+        remaining: Option<AtomicUsize>,
+    }
+
+    #[cfg(test)]
+    impl PhysicalExprAdapterFactory for FaultyAdapterFactory {
+        fn create(
+            &self,
+            logical_file_schema: SchemaRef,
+            physical_file_schema: SchemaRef,
+        ) -> Result<Arc<dyn PhysicalExprAdapter>> {
+            if let Some(remaining) = &self.remaining {
+                let is_legacy = physical_file_schema
+                    .metadata()
+                    .contains_key(REBASE_FILE_KEY_METADATA);
+                let still_broken = is_legacy
+                    && remaining
+                        .fetch_update(Ordering::AcqRel, Ordering::Acquire, |left| {
+                            left.checked_sub(1)
+                        })
+                        .is_ok();
+                if !still_broken {
+                    return self.inner.create(logical_file_schema, physical_file_schema);
+                }
+            }
+            let mut metadata = physical_file_schema.metadata().clone();
+            match self.fault {
+                AdapterFault::DropKey => {
+                    metadata.remove(REBASE_FILE_KEY_METADATA);
+                }
+                AdapterFault::UnknownKey => {
+                    metadata.insert(
+                        REBASE_FILE_KEY_METADATA.to_string(),
+                        "no-such-file".to_string(),
+                    );
+                }
+                AdapterFault::Bypass => {
+                    return datafusion_physical_expr_adapter::DefaultPhysicalExprAdapterFactory
+                        .create(logical_file_schema, physical_file_schema);
+                }
+            }
+            let physical = Arc::new(Schema::new_with_metadata(
+                physical_file_schema.fields().clone(),
+                metadata,
+            ));
+            self.inner.create(logical_file_schema, physical)
+        }
+    }
+
+    /// Fault injection for tests: puts `fault` in front of the expression adapter of every Parquet
+    /// scan in `plan`.
+    #[cfg(test)]
+    pub(crate) fn inject_adapter_fault(
+        plan: Arc<dyn datafusion::physical_plan::ExecutionPlan>,
+        fault: AdapterFault,
+    ) -> Result<Arc<dyn datafusion::physical_plan::ExecutionPlan>> {
+        inject_adapter_fault_with(plan, fault, false)
+    }
+
+    /// Like [`inject_adapter_fault`], but the fault hits only the first LEGACY file that each
+    /// scan opens, in the first run that opens one. The same plan then runs healthy.
+    #[cfg(test)]
+    pub(crate) fn inject_adapter_fault_once(
+        plan: Arc<dyn datafusion::physical_plan::ExecutionPlan>,
+        fault: AdapterFault,
+    ) -> Result<Arc<dyn datafusion::physical_plan::ExecutionPlan>> {
+        inject_adapter_fault_with(plan, fault, true)
+    }
+
+    #[cfg(test)]
+    fn inject_adapter_fault_with(
+        plan: Arc<dyn datafusion::physical_plan::ExecutionPlan>,
+        fault: AdapterFault,
+        once: bool,
+    ) -> Result<Arc<dyn datafusion::physical_plan::ExecutionPlan>> {
+        use datafusion::datasource::{
+            physical_plan::{FileScanConfigBuilder, ParquetSource},
+            source::DataSourceExec,
+        };
+        plan.transform_up(|node| {
+            let Some(source) = node.downcast_ref::<DataSourceExec>() else {
+                return Ok(Transformed::no(node));
+            };
+            let Some((config, _)) = source.downcast_to_file_source::<ParquetSource>() else {
+                return Ok(Transformed::no(node));
+            };
+            let Some(inner) = config.expr_adapter_factory.clone() else {
+                return Ok(Transformed::no(node));
+            };
+            let config = FileScanConfigBuilder::from(config.clone())
+                .with_expr_adapter(Some(Arc::new(FaultyAdapterFactory {
+                    inner,
+                    fault,
+                    remaining: once.then(|| AtomicUsize::new(1)),
+                })))
+                .build();
+            Ok(Transformed::yes(DataSourceExec::from_data_source(config)
+                as Arc<dyn datafusion::physical_plan::ExecutionPlan>))
+        })
+        .map(|transformed| transformed.data)
+    }
+
+    #[derive(Debug)]
+    enum AdapterMode {
+        /// No LEGACY leaf in this file: leave every expression exactly as the Delta adapter made it.
+        Unmarked,
+        /// Wrap every read of a root column that has a LEGACY leaf in this file.
+        Rebase(Arc<DateTimeRebaseSpec>),
+    }
+
+    #[derive(Debug)]
+    struct RebaseAwarePhysicalExprAdapter {
+        inner: Arc<dyn PhysicalExprAdapter>,
+        mode: AdapterMode,
+    }
+
+    impl PhysicalExprAdapter for RebaseAwarePhysicalExprAdapter {
+        fn rewrite(&self, expr: Arc<dyn PhysicalExpr>) -> Result<Arc<dyn PhysicalExpr>> {
+            let expr = self.inner.rewrite(expr)?;
+            match &self.mode {
+                AdapterMode::Unmarked => Ok(expr),
+                AdapterMode::Rebase(spec) => wrap_legacy_columns(expr, spec),
+            }
+        }
+    }
+
+    /// Wraps every `Column` that reads a root column with a LEGACY leaf. `Literal`s and every other
+    /// node are left alone. This is one rule for projections, predicates and dynamic filters.
+    fn wrap_legacy_columns(
+        expr: Arc<dyn PhysicalExpr>,
+        spec: &Arc<DateTimeRebaseSpec>,
+    ) -> Result<Arc<dyn PhysicalExpr>> {
+        let roots = spec.legacy_root_columns();
+        if roots.is_empty() {
+            return Ok(expr);
+        }
+        expr.transform_up(|node| {
+            Ok(match node.downcast_ref::<Column>() {
+                Some(column) if roots.contains(column.name()) => {
+                    Transformed::yes(Arc::new(LegacyRebaseExpr {
+                        root: column.name().to_owned(),
+                        child: Arc::clone(&node),
+                        spec: Arc::clone(spec),
+                    }) as Arc<dyn PhysicalExpr>)
+                }
+                _ => Transformed::no(node),
+            })
+        })
+        .map(|transformed| transformed.data)
+    }
+
+    /// The logical value of a column that Spark wrote in LEGACY mode: its decoded child, rebased
+    /// from the hybrid Julian/Gregorian calendar to the proleptic Gregorian one.
+    ///
+    /// The data type and nullability are the child's. The spec is the file's, derived from the
+    /// Parquet descriptor, so INT96 and INT64, nested leaves and zone modes follow
+    /// [`rebase_array`]. Arrays that need no change are returned as they are.
+    ///
+    /// DataFusion's pruning builders only recognise a `Column`, a cast or a negation of one as an
+    /// operand, so a comparison over this expression is not translated into row-group statistics,
+    /// page index or bloom filter pruning (`datafusion-pruning` 56.0.0
+    /// `pruning_predicate.rs:1230-1303`, `:1455`, `:1610`; `datafusion-physical-expr` 56.0.0
+    /// `utils/guarantee.rs:483,495,522`). Those hold raw values for these leaves. A pushed row
+    /// filter evaluates this expression, so it sees the logical value.
+    ///
+    /// It exists only inside the opener of one file. It is not part of a serialized plan, whose
+    /// predicate is the one DataFusion was given before any file adapter ran.
+    #[derive(Debug, Eq)]
+    pub(crate) struct LegacyRebaseExpr {
+        child: Arc<dyn PhysicalExpr>,
+        /// Root column of this file whose leaves the spec lists.
+        root: String,
+        spec: Arc<DateTimeRebaseSpec>,
+    }
+
+    impl PartialEq for LegacyRebaseExpr {
+        fn eq(&self, other: &Self) -> bool {
+            self.root == other.root
+                && self.child.as_ref() == other.child.as_ref()
+                && (Arc::ptr_eq(&self.spec, &other.spec) || self.spec == other.spec)
+        }
+    }
+
+    impl Hash for LegacyRebaseExpr {
+        fn hash<H: Hasher>(&self, state: &mut H) {
+            self.root.hash(state);
+            self.child.as_ref().hash(state);
+        }
+    }
+
+    impl fmt::Display for LegacyRebaseExpr {
+        fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            write!(f, "legacy_rebase({})", self.child)
+        }
+    }
+
+    impl PhysicalExpr for LegacyRebaseExpr {
+        fn data_type(&self, input_schema: &Schema) -> Result<DataType> {
+            self.child.data_type(input_schema)
+        }
+
+        fn nullable(&self, input_schema: &Schema) -> Result<bool> {
+            self.child.nullable(input_schema)
+        }
+
+        fn evaluate(&self, batch: &RecordBatch) -> Result<ColumnarValue> {
+            let array = self.child.evaluate(batch)?.into_array(batch.num_rows())?;
+            let rebased = rebase_array(&array, &self.spec, &LeafPath::root(&self.root))
+                .map_err(DataFusionError::from)?;
+            Ok(ColumnarValue::Array(rebased))
+        }
+
+        fn children(&self) -> Vec<&Arc<dyn PhysicalExpr>> {
+            vec![&self.child]
+        }
+
+        fn with_new_children(
+            self: Arc<Self>,
+            children: Vec<Arc<dyn PhysicalExpr>>,
+        ) -> Result<Arc<dyn PhysicalExpr>> {
+            let [child] = <[_; 1]>::try_from(children).map_err(|children| {
+                DataFusionError::Internal(format!(
+                    "LegacyRebaseExpr expects one child, got {}",
+                    children.len()
+                ))
+            })?;
+            Ok(Arc::new(Self {
+                child,
+                root: self.root.clone(),
+                spec: Arc::clone(&self.spec),
+            }))
+        }
+
+        fn fmt_sql(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            write!(f, "legacy_rebase(")?;
+            self.child.fmt_sql(f)?;
+            write!(f, ")")
+        }
+    }
+
+    #[derive(Clone, Copy, Debug)]
+    pub(crate) enum RebaseFileKey {
+        PartitionValue(usize),
+    }
+
+    impl RebaseFileKey {
+        fn get(self, file: &PartitionedFile) -> Result<String> {
+            match self {
+                Self::PartitionValue(index) => {
+                    scalar_string(file.partition_values.get(index).ok_or_else(|| {
+                        DataFusionError::Internal(format!(
+                            "Parquet file has no rebase key partition value at index {index}"
+                        ))
+                    })?)
+                    .map(str::to_owned)
+                    .ok_or_else(|| {
+                        DataFusionError::Internal("Parquet file rebase key is not a string".into())
+                    })
+                }
+            }
+        }
+    }
+
+    fn scalar_string(value: &ScalarValue) -> Option<&str> {
+        match value {
+            ScalarValue::Dictionary(_, value) => scalar_string(value),
+            ScalarValue::Utf8(Some(value))
+            | ScalarValue::Utf8View(Some(value))
+            | ScalarValue::LargeUtf8(Some(value)) => Some(value),
+            _ => None,
+        }
+    }
+
+    #[derive(Debug)]
+    pub(crate) struct RebaseAwareParquetFileReaderFactory {
+        inner: Arc<dyn ParquetFileReaderFactory>,
+        read_schema: Arc<Schema>,
+        session_timezone: Option<String>,
+        file_key: RebaseFileKey,
+        claim: RebaseClaim,
+        source_id: usize,
+    }
+
+    impl RebaseAwareParquetFileReaderFactory {
+        pub(crate) fn new(
+            inner: Arc<dyn ParquetFileReaderFactory>,
+            read_schema: Arc<Schema>,
+            session_timezone: Option<String>,
+            file_key: RebaseFileKey,
+            claim: RebaseClaim,
+        ) -> Self {
+            Self {
+                inner,
+                read_schema,
+                session_timezone,
+                file_key,
+                claim,
+                source_id: NEXT_SOURCE_ID.fetch_add(1, Ordering::Relaxed),
+            }
+        }
+    }
+
+    impl ParquetFileReaderFactory for RebaseAwareParquetFileReaderFactory {
+        fn create_reader(
+            &self,
+            partition_index: usize,
+            file: PartitionedFile,
+            metadata_size_hint: Option<usize>,
+            metrics: &datafusion::physical_plan::metrics::ExecutionPlanMetricsSet,
+        ) -> Result<Box<dyn AsyncFileReader + Send>> {
+            let file_key = self.file_key.get(&file)?;
+            let inner =
+                self.inner
+                    .create_reader(partition_index, file, metadata_size_hint, metrics)?;
+            Ok(Box::new(RebaseAwareAsyncFileReader {
+                inner,
+                file_key,
+                read_schema: Arc::clone(&self.read_schema),
+                session_timezone: self.session_timezone.clone(),
+                claim: self.claim,
+                source_id: self.source_id,
+                partition_index,
+                // The run that is creating this reader, if the call came from a guarded scan.
+                tracker: CoverageTracker::current(),
+                coverage: None,
+            }))
+        }
+    }
+
+    struct RebaseAwareAsyncFileReader {
+        inner: Box<dyn AsyncFileReader + Send>,
+        file_key: String,
+        read_schema: Arc<Schema>,
+        session_timezone: Option<String>,
+        claim: RebaseClaim,
+        source_id: usize,
+        partition_index: usize,
+        /// The run that created this reader. A LEGACY file cannot be opened without one.
+        tracker: Option<Arc<CoverageTracker>>,
+        /// Set once this reader has classified the footer.
+        coverage: Option<Arc<RebaseCoverage>>,
+    }
+
+    impl RebaseAwareAsyncFileReader {
+        /// No byte of a LEGACY file's data is served unless somebody has taken responsibility for
+        /// converting it. DataFusion creates the file's expression adapter after the footer and
+        /// before it reads any data, so an unclaimed file here means that the adapter never ran
+        /// or did not find this file.
+        fn ensure_claimed(&self) -> parquet::errors::Result<()> {
+            match &self.coverage {
+                Some(coverage) if coverage.claim == RebaseClaim::Adapter => coverage
+                    .ensure_claimed()
+                    .map_err(|err| ParquetError::General(err.to_string())),
+                _ => Ok(()),
+            }
+        }
+    }
+
+    impl AsyncFileReader for RebaseAwareAsyncFileReader {
+        fn get_bytes(
+            &mut self,
+            range: Range<u64>,
+        ) -> BoxFuture<'_, parquet::errors::Result<Bytes>> {
+            if let Err(err) = self.ensure_claimed() {
+                return futures::future::ready(Err(err)).boxed();
+            }
+            self.inner.get_bytes(range)
+        }
+
+        fn get_byte_ranges(
+            &mut self,
+            ranges: Vec<Range<u64>>,
+        ) -> BoxFuture<'_, parquet::errors::Result<Vec<Bytes>>> {
+            if let Err(err) = self.ensure_claimed() {
+                return futures::future::ready(Err(err)).boxed();
+            }
+            self.inner.get_byte_ranges(ranges)
+        }
+
+        fn get_metadata<'a>(
+            &'a mut self,
+            options: Option<&'a ArrowReaderOptions>,
+        ) -> BoxFuture<'a, parquet::errors::Result<Arc<ParquetMetaData>>> {
+            async move {
+                let metadata = self.inner.get_metadata(options).await?;
+                let key_values = metadata
+                    .file_metadata()
+                    .key_value_metadata()
+                    .map(Vec::as_slice)
+                    .unwrap_or_default();
+                let marked = footer_rebase_policy(key_values).is_some();
+                // A source whose consumer converts needs a token for every file, so that the
+                // consumer can tell a file with nothing to convert from one it never saw open.
+                // Any other source has a token only for a file with legacy markers.
+                if !marked && self.claim == RebaseClaim::Adapter {
+                    return Ok(metadata);
+                }
+                let spec = if marked {
+                    datetime_rebase_mode(
+                        metadata.as_ref(),
+                        self.read_schema.as_ref(),
+                        self.session_timezone.as_deref(),
+                    )
+                    .map_err(|err| ParquetError::General(err.to_string()))?
+                } else {
+                    None
+                };
+                // This open's own token, registered with the run that created the reader. The same
+                // file can be opened again, by a later execution of the plan or at the same time,
+                // and each open is covered on its own. A reader that no run created cannot be
+                // covered, and a LEGACY file is not read without coverage.
+                let Some(tracker) = self.tracker.clone() else {
+                    return Err(ParquetError::General(format!(
+                        "file '{}' was opened outside of a coverage scope, so its Spark LEGACY \
+                         values could not be guaranteed to be converted",
+                        self.file_key
+                    )));
+                };
+                let coverage = RebaseCoverage::new(
+                    spec.map(Arc::new),
+                    self.file_key.clone(),
+                    &tracker,
+                    self.source_id,
+                    self.partition_index,
+                    self.claim,
+                );
+                tracker.register(&coverage);
+                #[cfg(test)]
+                TRACKED_OPENS.fetch_add(1, Ordering::Relaxed);
+                let map_key = format!("{}#{}", self.file_key, coverage.open_id);
+                self.coverage = Some(coverage);
+                if !marked {
+                    return Ok(metadata);
+                }
+                // Preserve row groups and page indexes while giving the per-file adapter a stable
+                // key for the descriptor-derived rebase spec. Only a marked footer reaches this
+                // metadata rebuild; the cached footer is not mutated.
+                let mut key_values = metadata
+                    .file_metadata()
+                    .key_value_metadata()
+                    .cloned()
+                    .unwrap_or_default();
+                key_values.retain(|entry| entry.key != REBASE_FILE_KEY_METADATA);
+                key_values.push(KeyValue::new(
+                    REBASE_FILE_KEY_METADATA.to_string(),
+                    Some(map_key),
+                ));
+                Ok(Arc::new(
+                    ParquetMetaDataBuilder::new_from_metadata(metadata.as_ref().clone())
+                        .set_key_value_metadata(Some(key_values))
+                        .build(),
+                ))
+            }
+            .boxed()
+        }
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use std::collections::HashSet;
+
+        use arrow_array::{Date32Array, Int64Array};
+        use arrow_schema::Field;
+        use datafusion::logical_expr::Operator;
+        use datafusion::physical_expr::expressions::{BinaryExpr, Column, Literal};
+        use datafusion_physical_expr_adapter::PhysicalExprAdapterFactory;
+        use deltalake_kernel_executor::query::scan::expr_adapter::DeltaPhysicalExprAdapterFactory;
+        use parquet::{
+            arrow::{ArrowWriter, PARQUET_FIELD_ID_META_KEY},
+            file::{
+                properties::WriterProperties,
+                reader::{FileReader, SerializedFileReader},
+            },
+        };
+
+        use super::*;
+
+        fn date_spec() -> DateTimeRebaseSpec {
+            DateTimeRebaseSpec {
+                legacy_date_leaves: HashSet::from([LeafPath::root("d")]),
+                legacy_adjusted_timestamp_leaves: HashSet::new(),
+                legacy_int96_leaves: HashSet::new(),
+                timestamp_mode: None,
+            }
+        }
+
+        /// An open of "legacy.parquet", registered with `tracker`, as the reader makes it.
+        fn open_in(
+            tracker: &Arc<CoverageTracker>,
+            spec: Option<DateTimeRebaseSpec>,
+            claim: RebaseClaim,
+        ) -> Arc<RebaseCoverage> {
+            let token = RebaseCoverage::new(
+                spec.map(Arc::new),
+                "legacy.parquet".into(),
+                tracker,
+                7,
+                3,
+                claim,
+            );
+            tracker.register(&token);
+            token
+        }
+
+        fn open_key(token: &RebaseCoverage) -> String {
+            format!("{}#{}", token.file_key, token.open_id)
+        }
+
+        fn reader_over(
+            inner: Box<dyn AsyncFileReader + Send>,
+            file_key: &str,
+            read_schema: Arc<Schema>,
+            tracker: Option<&Arc<CoverageTracker>>,
+            claim: RebaseClaim,
+        ) -> RebaseAwareAsyncFileReader {
+            RebaseAwareAsyncFileReader {
+                inner,
+                file_key: file_key.into(),
+                read_schema,
+                session_timezone: None,
+                claim,
+                source_id: 7,
+                partition_index: 3,
+                tracker: tracker.map(Arc::clone),
+                coverage: None,
+            }
+        }
+
+        struct MetadataOnlyReader {
+            metadata: Arc<ParquetMetaData>,
+        }
+
+        impl AsyncFileReader for MetadataOnlyReader {
+            fn get_bytes(
+                &mut self,
+                _range: Range<u64>,
+            ) -> BoxFuture<'_, parquet::errors::Result<Bytes>> {
+                async { Err(ParquetError::General("unexpected byte read".into())) }.boxed()
+            }
+
+            fn get_metadata<'a>(
+                &'a mut self,
+                _options: Option<&'a ArrowReaderOptions>,
+            ) -> BoxFuture<'a, parquet::errors::Result<Arc<ParquetMetaData>>> {
+                let metadata = Arc::clone(&self.metadata);
+                async move { Ok(metadata) }.boxed()
+            }
+        }
+
+        fn date_metadata(key_values: Option<Vec<KeyValue>>) -> Result<Arc<ParquetMetaData>> {
+            let schema = Arc::new(Schema::new(vec![Field::new("d", DataType::Date32, false)]));
+            let batch = RecordBatch::try_new(
+                Arc::clone(&schema),
+                vec![Arc::new(Date32Array::from(vec![-719_164]))],
+            )?;
+            let properties = WriterProperties::builder()
+                .set_key_value_metadata(key_values)
+                .build();
+            let mut bytes = Vec::new();
+            let mut writer = ArrowWriter::try_new(&mut bytes, schema, Some(properties))?;
+            writer.write(&batch)?;
+            writer.close()?;
+            let reader = SerializedFileReader::new(Bytes::from(bytes))?;
+            Ok(Arc::new(reader.metadata().clone()))
+        }
+
+        fn marked_footer() -> Result<Arc<ParquetMetaData>> {
+            date_metadata(Some(vec![
+                KeyValue::new(SPARK_VERSION_KEY.into(), Some("4.2.0".into())),
+                KeyValue::new(SPARK_LEGACY_DATETIME_KEY.into(), Some(String::new())),
+            ]))
+        }
+
+        fn read_schema() -> Arc<Schema> {
+            Arc::new(Schema::new(vec![Field::new("d", DataType::Date32, false)]))
+        }
+
+        #[tokio::test]
+        async fn metadata_is_only_augmented_for_spark_rebase_files() -> Result<()> {
+            let tracker = CoverageTracker::new();
+
+            // An unmarked file gets no token and no extra work, and needs no tracker.
+            let original = date_metadata(None)?;
+            let mut reader = reader_over(
+                Box::new(MetadataOnlyReader {
+                    metadata: Arc::clone(&original),
+                }),
+                "unmarked.parquet",
+                read_schema(),
+                None,
+                RebaseClaim::Adapter,
+            );
+            let returned = reader.get_metadata(None).await?;
+            assert!(Arc::ptr_eq(&original, &returned));
+            assert!(tracker.adapter_opens.lock().unwrap().is_empty());
+
+            // A marked one gets this open's token, registered with the run's tracker, and a key
+            // that names the open.
+            let mut reader = reader_over(
+                Box::new(MetadataOnlyReader {
+                    metadata: marked_footer()?,
+                }),
+                "legacy.parquet",
+                read_schema(),
+                Some(&tracker),
+                RebaseClaim::Adapter,
+            );
+            let returned = reader.get_metadata(None).await?;
+            let key = returned
+                .file_metadata()
+                .key_value_metadata()
+                .and_then(|metadata| {
+                    metadata
+                        .iter()
+                        .find(|entry| entry.key == REBASE_FILE_KEY_METADATA)
+                })
+                .and_then(|entry| entry.value.clone())
+                .expect("the adapter's key");
+            let opens = tracker.adapter_opens.lock().unwrap().clone();
+            let [token] = opens.as_slice() else {
+                panic!("exactly one open expected, got {}", opens.len());
+            };
+            assert_eq!(key, open_key(token));
+            assert_eq!(
+                token.spec().expect("LEGACY spec").legacy_root_columns(),
+                HashSet::from(["d".to_string()])
+            );
+            assert_eq!(token.state(), CoverageState::Pending);
+            assert_eq!(
+                (token.source_id, token.partition_index, token.generation),
+                (7, 3, tracker.generation)
+            );
+
+            // Opening the same file again is a second, separate open.
+            let mut again = reader_over(
+                Box::new(MetadataOnlyReader {
+                    metadata: marked_footer()?,
+                }),
+                "legacy.parquet",
+                read_schema(),
+                Some(&tracker),
+                RebaseClaim::Adapter,
+            );
+            again.get_metadata(None).await?;
+            let opens = tracker.adapter_opens.lock().unwrap().clone();
+            assert_eq!(opens.len(), 2);
+            assert_ne!(opens[0].open_id, opens[1].open_id);
+            Ok(())
+        }
+
+        #[tokio::test]
+        async fn legacy_file_cannot_be_opened_outside_a_coverage_scope() -> Result<()> {
+            let mut reader = reader_over(
+                Box::new(MetadataOnlyReader {
+                    metadata: marked_footer()?,
+                }),
+                "legacy.parquet",
+                read_schema(),
+                None,
+                RebaseClaim::Adapter,
+            );
+            let err = reader.get_metadata(None).await.unwrap_err().to_string();
+            assert!(err.contains("outside of a coverage scope"), "{err}");
+            Ok(())
+        }
+
+        #[tokio::test]
+        async fn source_whose_consumer_converts_has_a_token_for_every_file() -> Result<()> {
+            let tracker = CoverageTracker::new();
+            let original = date_metadata(None)?;
+            let mut reader = reader_over(
+                Box::new(MetadataOnlyReader {
+                    metadata: Arc::clone(&original),
+                }),
+                "unmarked.parquet",
+                read_schema(),
+                Some(&tracker),
+                RebaseClaim::Decoded,
+            );
+            let returned = reader.get_metadata(None).await?;
+            // Nothing to convert, and the footer is not copied; but the run knows the file opened.
+            assert!(Arc::ptr_eq(&original, &returned));
+            let token = tracker.decoded_open("unmarked.parquet")?;
+            assert!(token.spec().is_none());
+            token.ensure_claimed()?;
+            Ok(())
+        }
+
+        #[tokio::test]
+        async fn reader_refuses_the_data_of_a_legacy_file_nobody_claimed() -> Result<()> {
+            let tracker = CoverageTracker::new();
+            let open = |claim| {
+                let mut reader = reader_over(
+                    Box::new(MetadataOnlyReader {
+                        metadata: marked_footer().unwrap(),
+                    }),
+                    "legacy.parquet",
+                    read_schema(),
+                    Some(&tracker),
+                    claim,
+                );
+                async move {
+                    reader.get_metadata(None).await?;
+                    Ok::<_, ParquetError>(reader)
+                }
+            };
+
+            // The adapter never claimed the file: no data is served, and the error says why.
+            let mut reader = open(RebaseClaim::Adapter).await?;
+            let err = reader.get_bytes(0..8).await.unwrap_err().to_string();
+            assert!(err.contains("without calendar rebasing"), "{err}");
+            assert!(
+                reader
+                    .get_byte_ranges(std::iter::once(0..8).collect())
+                    .await
+                    .is_err()
+            );
+
+            // Once the adapter has claimed it, the read goes through to the inner reader.
+            let token = Arc::clone(tracker.adapter_opens.lock().unwrap().last().unwrap());
+            token.claim_for_adapter();
+            let err = reader.get_bytes(0..8).await.unwrap_err().to_string();
+            assert!(err.contains("unexpected byte read"), "{err}");
+
+            // A source whose consumer converts the decoded batches does not need the adapter.
+            let mut reader = open(RebaseClaim::Decoded).await?;
+            let err = reader.get_bytes(0..8).await.unwrap_err().to_string();
+            assert!(err.contains("unexpected byte read"), "{err}");
+            Ok(())
+        }
+
+        #[test]
+        fn coverage_is_claimed_once_and_checked_only_for_legacy_leaves() {
+            let tracker = CoverageTracker::new();
+            let token = open_in(&tracker, Some(date_spec()), RebaseClaim::Decoded);
+            assert!(token.ensure_claimed().is_err());
+            token.claim_for_decoded_batches();
+            assert_eq!(token.state(), CoverageState::Dv);
+            token.claim_for_adapter(); // the first claim wins
+            assert_eq!(token.state(), CoverageState::Dv);
+            assert!(token.ensure_claimed().is_ok());
+
+            // A footer with legacy markers but no LEGACY leaf has nothing to convert.
+            let nothing = open_in(&tracker, None, RebaseClaim::Adapter);
+            assert!(nothing.ensure_claimed().is_ok());
+        }
+
+        #[test]
+        fn trackers_do_not_see_each_others_opens() {
+            let first = CoverageTracker::new();
+            let second = CoverageTracker::new();
+            assert!(second.generation > first.generation);
+            let stuck = open_in(&first, Some(date_spec()), RebaseClaim::Adapter);
+            let other = open_in(&second, Some(date_spec()), RebaseClaim::Adapter);
+
+            // `first` has an open that nobody claimed. `second` is unaffected, however the two
+            // runs interleave, and claiming one run's open does not settle the other's.
+            other.claim_for_adapter();
+            assert!(second.ensure_adapter_claims().is_ok());
+            assert!(first.ensure_adapter_claims().is_err());
+            stuck.claim_for_adapter();
+            assert!(first.ensure_adapter_claims().is_ok());
+        }
+
+        #[test]
+        fn decoded_open_is_an_error_unless_the_run_opened_the_file_once() {
+            let tracker = CoverageTracker::new();
+            let err = tracker
+                .decoded_open("legacy.parquet")
+                .unwrap_err()
+                .to_string();
+            assert!(err.contains("no record of opening the file"), "{err}");
+            let first = open_in(&tracker, Some(date_spec()), RebaseClaim::Decoded);
+            assert_eq!(
+                tracker.decoded_open("legacy.parquet").unwrap().open_id,
+                first.open_id
+            );
+            open_in(&tracker, Some(date_spec()), RebaseClaim::Decoded);
+            let err = tracker
+                .decoded_open("legacy.parquet")
+                .unwrap_err()
+                .to_string();
+            assert!(err.contains("opened 2 times"), "{err}");
+            // Another run has its own opens.
+            assert!(
+                CoverageTracker::new()
+                    .decoded_open("legacy.parquet")
+                    .is_err()
+            );
+        }
+
+        #[test]
+        fn tracker_scope_nests_and_restores() {
+            assert!(CoverageTracker::current().is_none());
+            let outer = CoverageTracker::new();
+            let inner = CoverageTracker::new();
+            outer.scoped(|| {
+                assert_eq!(
+                    CoverageTracker::current().unwrap().generation,
+                    outer.generation
+                );
+                inner.scoped(|| {
+                    assert_eq!(
+                        CoverageTracker::current().unwrap().generation,
+                        inner.generation
+                    );
+                });
+                assert_eq!(
+                    CoverageTracker::current().unwrap().generation,
+                    outer.generation
+                );
+            });
+            assert!(CoverageTracker::current().is_none());
+            // Also when the scoped call panics.
+            let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                outer.scoped(|| panic!("x"))
+            }));
+            assert!(panicked.is_err());
+            assert!(CoverageTracker::current().is_none());
+        }
+
+        fn batch_stream(batches: usize) -> SendableRecordBatchStream {
+            let batch = legacy_date_batch(vec![Some(0), Some(1)]).unwrap();
+            let schema = batch.schema();
+            Box::pin(
+                datafusion::physical_plan::stream::RecordBatchStreamAdapter::new(
+                    schema,
+                    futures::stream::iter((0..batches).map(move |_| Ok(batch.clone()))),
+                ),
+            )
+        }
+
+        fn guarded(
+            tracker: &Arc<CoverageTracker>,
+            batches: usize,
+            fetch: Option<usize>,
+        ) -> CoverageStream {
+            CoverageStream {
+                inner: batch_stream(batches),
+                tracker: Arc::clone(tracker),
+                fetch,
+                rows: 0,
+                finished: false,
+            }
+        }
+
+        #[tokio::test]
+        async fn stream_checks_its_own_tracker_at_its_natural_end() {
+            use futures::TryStreamExt as _;
+            let tracker = CoverageTracker::new();
+            let stuck = open_in(&tracker, Some(date_spec()), RebaseClaim::Adapter);
+
+            // A violation: the stream is exhausted and the open was never claimed.
+            let err = guarded(&tracker, 2, None)
+                .try_collect::<Vec<_>>()
+                .await
+                .unwrap_err();
+            assert!(
+                err.to_string().contains("without calendar rebasing"),
+                "{err}"
+            );
+
+            // Not violations:
+            // - the limit that was pushed into the source is reached, so the end is not natural;
+            let rows = guarded(&tracker, 2, Some(4))
+                .try_collect::<Vec<_>>()
+                .await
+                .unwrap();
+            assert_eq!(rows.len(), 2);
+            // - the stream is dropped before its end;
+            let mut early = guarded(&tracker, 3, None);
+            assert!(early.try_next().await.unwrap().is_some());
+            drop(early);
+            // - another run has the stuck open, not this one;
+            let other = CoverageTracker::new();
+            guarded(&other, 2, None)
+                .try_collect::<Vec<_>>()
+                .await
+                .unwrap();
+            // - and a claimed open is fine.
+            stuck.claim_for_adapter();
+            guarded(&tracker, 2, None)
+                .try_collect::<Vec<_>>()
+                .await
+                .unwrap();
+        }
+
+        fn legacy_date_batch(days: Vec<Option<i32>>) -> Result<RecordBatch> {
+            Ok(RecordBatch::try_new(
+                Arc::new(Schema::new(vec![
+                    Field::new("d", DataType::Date32, true),
+                    Field::new("id", DataType::Int64, true),
+                ])),
+                vec![
+                    Arc::new(Date32Array::from(days.clone())),
+                    Arc::new(Int64Array::from_iter_values(0..days.len() as i64)),
+                ],
+            )?)
+        }
+
+        #[test]
+        fn rebase_expr_converts_decoded_values_once_and_keeps_literals() -> Result<()> {
+            let spec = Arc::new(date_spec());
+            let batch = legacy_date_batch(vec![Some(-354_221), None, Some(0)])?;
+            // `d = DATE 1000-03-01` (-354_226) and a literal arithmetic partner that must not move.
+            let predicate: Arc<dyn PhysicalExpr> = Arc::new(BinaryExpr::new(
+                Arc::new(Column::new("d", 0)),
+                Operator::Eq,
+                Arc::new(Literal::new(ScalarValue::Date32(Some(-354_226)))),
+            ));
+            let wrapped = wrap_legacy_columns(Arc::clone(&predicate), &spec)?;
+            let binary = wrapped.downcast_ref::<BinaryExpr>().expect("binary");
+            assert!(binary.left().downcast_ref::<LegacyRebaseExpr>().is_some());
+            assert_eq!(
+                binary
+                    .right()
+                    .downcast_ref::<Literal>()
+                    .expect("literal untouched")
+                    .value(),
+                &ScalarValue::Date32(Some(-354_226))
+            );
+            let result = wrapped.evaluate(&batch)?.into_array(3)?;
+            let result = result
+                .as_any()
+                .downcast_ref::<arrow_array::BooleanArray>()
+                .unwrap();
+            assert_eq!(
+                result.iter().collect::<Vec<_>>(),
+                vec![Some(true), None, Some(false)]
+            );
+
+            // A column that is not LEGACY in this file, and a bare literal, are not wrapped.
+            let other: Arc<dyn PhysicalExpr> = Arc::new(Column::new("id", 1));
+            assert!(Arc::ptr_eq(
+                &wrap_legacy_columns(Arc::clone(&other), &spec)?,
+                &other
+            ));
+            let constant: Arc<dyn PhysicalExpr> =
+                Arc::new(Literal::new(ScalarValue::Date32(Some(-354_226))));
+            assert!(Arc::ptr_eq(
+                &wrap_legacy_columns(Arc::clone(&constant), &spec)?,
+                &constant
+            ));
+            Ok(())
+        }
+
+        #[test]
+        fn rebase_expr_keeps_type_nullability_and_identity() -> Result<()> {
+            let spec = Arc::new(date_spec());
+            let schema = Schema::new(vec![Field::new("d", DataType::Date32, true)]);
+            let column: Arc<dyn PhysicalExpr> = Arc::new(Column::new("d", 0));
+            let wrapped = wrap_legacy_columns(Arc::clone(&column), &spec)?;
+            assert_eq!(wrapped.data_type(&schema)?, DataType::Date32);
+            assert!(wrapped.nullable(&schema)?);
+            assert_eq!(wrapped.to_string(), "legacy_rebase(d@0)");
+            // Same file, same column: equal and with equal hashes.
+            let again = wrap_legacy_columns(Arc::clone(&column), &Arc::new(date_spec()))?;
+            assert!(wrapped.as_ref() == again.as_ref());
+            // `with_new_children` rebuilds the wrapper around a re-indexed column.
+            let moved = Arc::clone(&wrapped)
+                .with_new_children(vec![Arc::new(Column::new("d", 3)) as Arc<dyn PhysicalExpr>])?;
+            assert_eq!(moved.to_string(), "legacy_rebase(d@3)");
+            assert!(Arc::clone(&wrapped).with_new_children(vec![]).is_err());
+            Ok(())
+        }
+
+        #[test]
+        fn rebase_expr_leaves_arrays_without_legacy_values_alone() -> Result<()> {
+            let spec = Arc::new(date_spec());
+            let batch = legacy_date_batch(vec![Some(0), Some(20_790), None])?;
+            let wrapped = wrap_legacy_columns(Arc::new(Column::new("d", 0)), &spec)?;
+            let rebased = wrapped.evaluate(&batch)?.into_array(3)?;
+            assert_eq!(&rebased, batch.column(0));
+            Ok(())
+        }
+
+        /// Raw footer statistics, page index and bloom filters of a LEGACY file hold the hybrid
+        /// calendar values. DataFusion's pruning builders only translate an operand that is a
+        /// `Column`, or a cast or negation of one, so a conjunct over a wrapped column must stay
+        /// "unknown" (`always_true`) and give no literal guarantee for bloom filters. The plain
+        /// column controls show that the same predicates would be translated otherwise.
+        #[test]
+        fn wrapped_columns_are_never_translated_into_pruning() -> Result<()> {
+            use datafusion::physical_expr::expressions::{
+                IsNotNullExpr, IsNullExpr, NotExpr, in_list,
+            };
+            use datafusion::physical_expr::utils::LiteralGuarantee;
+            use datafusion::physical_optimizer::pruning::PruningPredicateBuilder;
+
+            let spec = Arc::new(date_spec());
+            let schema = Arc::new(Schema::new(vec![Field::new("d", DataType::Date32, true)]));
+            let day = |days| -> Arc<dyn PhysicalExpr> {
+                Arc::new(Literal::new(ScalarValue::Date32(Some(days))))
+            };
+            let compare = |left: Arc<dyn PhysicalExpr>, op| -> Arc<dyn PhysicalExpr> {
+                Arc::new(BinaryExpr::new(left, op, day(-354_226)))
+            };
+            let predicates = |column: &dyn Fn() -> Result<Arc<dyn PhysicalExpr>>| -> Result<Vec<(&'static str, Arc<dyn PhysicalExpr>)>> {
+                Ok(vec![
+                    ("eq", compare(column()?, Operator::Eq)),
+                    ("lt", compare(column()?, Operator::Lt)),
+                    ("not eq", Arc::new(NotExpr::new(compare(column()?, Operator::Eq)))),
+                    (
+                        "in list",
+                        in_list(column()?, vec![day(-354_226), day(0)], &false, schema.as_ref())?,
+                    ),
+                    ("is null", Arc::new(IsNullExpr::new(column()?))),
+                    ("is not null", Arc::new(IsNotNullExpr::new(column()?))),
+                    (
+                        "and",
+                        Arc::new(BinaryExpr::new(
+                            compare(column()?, Operator::GtEq),
+                            Operator::And,
+                            compare(column()?, Operator::Lt),
+                        )),
+                    ),
+                ])
+            };
+            let plain = || -> Result<Arc<dyn PhysicalExpr>> { Ok(Arc::new(Column::new("d", 0))) };
+            let wrapped = || -> Result<Arc<dyn PhysicalExpr>> {
+                wrap_legacy_columns(Arc::new(Column::new("d", 0)), &spec)
+            };
+
+            for (name, predicate) in predicates(&plain)? {
+                // DataFusion itself does not translate `NOT (col = lit)`.
+                if name == "not eq" {
+                    continue;
+                }
+                let pruning = PruningPredicateBuilder::new()
+                    .with_file_schema(Arc::clone(&schema))
+                    .try_build(predicate)?;
+                assert!(!pruning.always_true(), "control {name} must be translated");
+            }
+            for (name, predicate) in predicates(&wrapped)? {
+                let pruning = PruningPredicateBuilder::new()
+                    .with_file_schema(Arc::clone(&schema))
+                    .try_build(Arc::clone(&predicate))?;
+                assert!(
+                    pruning.always_true(),
+                    "{name}: a predicate over a wrapped column must not prune"
+                );
+                assert!(
+                    pruning.literal_guarantees().is_empty()
+                        && LiteralGuarantee::analyze(&predicate).is_empty(),
+                    "{name}: a wrapped column must not produce bloom filter guarantees"
+                );
+            }
+            for (name, predicate) in predicates(&plain)? {
+                if name == "eq" || name == "in list" {
+                    assert!(
+                        !LiteralGuarantee::analyze(&predicate).is_empty(),
+                        "control {name} must produce a guarantee"
+                    );
+                }
+            }
+            Ok(())
+        }
+
+        fn adapter_factory() -> RebaseAwarePhysicalExprAdapterFactory {
+            RebaseAwarePhysicalExprAdapterFactory::new(Arc::new(DeltaPhysicalExprAdapterFactory))
+        }
+
+        #[test]
+        fn adapter_wraps_only_the_files_with_a_spec_and_claims_them() -> Result<()> {
+            let physical = |key: Option<&str>| {
+                Arc::new(Schema::new_with_metadata(
+                    vec![
+                        Field::new("d", DataType::Date32, true),
+                        Field::new("id", DataType::Int64, true),
+                    ],
+                    key.map(|key| {
+                        HashMap::from([(REBASE_FILE_KEY_METADATA.to_string(), key.to_string())])
+                    })
+                    .unwrap_or_default(),
+                ))
+            };
+            let tracker = CoverageTracker::new();
+            let legacy = open_in(&tracker, Some(date_spec()), RebaseClaim::Adapter);
+            let corrected = open_in(&tracker, None, RebaseClaim::Adapter);
+            let factory = adapter_factory();
+            let predicate: Arc<dyn PhysicalExpr> = Arc::new(BinaryExpr::new(
+                Arc::new(Column::new("d", 0)),
+                Operator::Eq,
+                Arc::new(Literal::new(ScalarValue::Date32(Some(-354_226)))),
+            ));
+            let rewrite = |key: Option<&str>| -> Result<Arc<dyn PhysicalExpr>> {
+                let schema = physical(key);
+                factory
+                    .create(Arc::clone(&schema), schema)?
+                    .rewrite(Arc::clone(&predicate))
+            };
+            assert_eq!(legacy.state(), CoverageState::Pending);
+            let wrapped = rewrite(Some(&open_key(&legacy)))?;
+            assert!(
+                wrapped
+                    .downcast_ref::<BinaryExpr>()
+                    .unwrap()
+                    .left()
+                    .downcast_ref::<LegacyRebaseExpr>()
+                    .is_some()
+            );
+            assert_eq!(legacy.state(), CoverageState::Adapter);
+
+            // A classified footer without a LEGACY leaf: nothing is wrapped, and the expression is
+            // the one the Delta adapter produced.
+            let unmarked = rewrite(Some(&open_key(&corrected)))?;
+            assert!(
+                unmarked
+                    .downcast_ref::<BinaryExpr>()
+                    .unwrap()
+                    .left()
+                    .downcast_ref::<Column>()
+                    .is_some()
+            );
+            // A file that has no marker at all and no key is untouched too.
+            assert!(
+                rewrite(None)?
+                    .downcast_ref::<BinaryExpr>()
+                    .unwrap()
+                    .left()
+                    .downcast_ref::<Column>()
+                    .is_some()
+            );
+
+            // Fault injection: a key that names no open is an error, not "unmarked": a file name
+            // alone, an open that never existed, and an open of another file.
+            for key in [
+                "legacy.parquet".to_string(),
+                "legacy.parquet#999999999".to_string(),
+                format!("other.parquet#{}", legacy.open_id),
+            ] {
+                let err = rewrite(Some(&key)).unwrap_err().to_string();
+                assert!(err.contains("has no classified file"), "{key}: {err}");
+            }
+            // And so is the key of an open that has been dropped.
+            let gone = open_key(&open_in(
+                &CoverageTracker::new(),
+                None,
+                RebaseClaim::Adapter,
+            ));
+            assert!(rewrite(Some(&gone)).is_err());
+            Ok(())
+        }
+
+        /// Fault injection: the internal file key is lost between the reader and the adapter, which
+        /// is what DataFusion does for scans with virtual columns. The schema still has the Spark
+        /// LEGACY footer markers, so the adapter must fail instead of returning raw values, with
+        /// or without column mapping and field IDs.
+        #[test]
+        fn schema_that_lost_its_file_key_is_an_error() -> Result<()> {
+            let field_with_id = |name: &str| {
+                Field::new(name, DataType::Date32, true).with_metadata(HashMap::from([(
+                    PARQUET_FIELD_ID_META_KEY.to_string(),
+                    "7".to_string(),
+                )]))
+            };
+            let marked = |version: &str, extra: Option<&str>| {
+                let mut metadata = HashMap::from([(SPARK_VERSION_KEY.to_string(), version.into())]);
+                if let Some(key) = extra {
+                    metadata.insert(key.to_string(), String::new());
+                }
+                metadata
+            };
+            let factory = adapter_factory();
+
+            // Name mode: the logical and the physical name differ.
+            let logical = Arc::new(Schema::new(vec![field_with_id("renamed_date")]));
+            let physical = Arc::new(Schema::new_with_metadata(
+                vec![field_with_id("col-physical")],
+                marked("4.2.0", Some(SPARK_LEGACY_DATETIME_KEY)),
+            ));
+            let err = factory.create(logical, physical).unwrap_err().to_string();
+            assert!(err.contains("lost the internal rebase file key"), "{err}");
+
+            // Plain names, an old Spark (LEGACY by version), and an INT96 marker.
+            for metadata in [
+                marked("4.2.0", Some(SPARK_LEGACY_DATETIME_KEY)),
+                marked("2.4.8", None),
+                marked("3.0.2", Some(SPARK_LEGACY_INT96_KEY)),
+            ] {
+                let schema = Arc::new(Schema::new_with_metadata(
+                    vec![Field::new("d", DataType::Date32, false)],
+                    metadata,
+                ));
+                assert!(factory.create(Arc::clone(&schema), schema).is_err());
+            }
+
+            // A Spark footer that is not LEGACY (a recent version, no markers) is not an error.
+            let corrected = Arc::new(Schema::new_with_metadata(
+                vec![Field::new("d", DataType::Date32, false)],
+                marked("4.2.0", None),
+            ));
+            assert!(factory.create(Arc::clone(&corrected), corrected).is_ok());
+            Ok(())
+        }
+    }
+}
+
+#[cfg(feature = "datafusion")]
+pub(crate) use datafusion_layer::CoverageTracker;
+#[cfg(all(feature = "datafusion", test))]
+pub(crate) use datafusion_layer::{
+    AdapterFault, TRACKED_OPENS, inject_adapter_fault, inject_adapter_fault_once,
+};
+#[cfg(feature = "datafusion")]
+pub(crate) use datafusion_layer::{
+    RebaseAwareParquetFileReaderFactory, RebaseAwarePhysicalExprAdapterFactory, RebaseClaim,
+    RebaseCoverageExec, RebaseFileKey,
+};
+
 #[cfg(test)]
 mod tests {
     use arrow_array::{
@@ -1171,7 +3014,7 @@ mod tests {
             DataType::Timestamp(TimeUnit::Microsecond, None),
             false,
         )]);
-        assert_eq!(datetime_rebase_mode_impl(metadata, &ntz, None, true)?, None);
+        assert_eq!(datetime_rebase_mode(metadata, &ntz, None)?, None);
 
         let adjusted = Schema::new(vec![
             Field::new(
@@ -1181,7 +3024,7 @@ mod tests {
             ),
             Field::new("added_date", DataType::Date32, true),
         ]);
-        assert!(datetime_rebase_mode_impl(metadata, &adjusted, None, true)?.is_some());
+        assert!(datetime_rebase_mode(metadata, &adjusted, None)?.is_some());
         Ok(())
     }
 

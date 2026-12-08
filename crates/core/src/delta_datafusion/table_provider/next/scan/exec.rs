@@ -24,7 +24,10 @@ use datafusion::physical_expr::expressions::Column;
 use datafusion::physical_expr::utils::collect_columns;
 use datafusion::physical_expr::{Distribution, EquivalenceProperties};
 use datafusion::physical_plan::execution_plan::{CardinalityEffect, PlanProperties};
-use datafusion::physical_plan::filter_pushdown::{FilterDescription, FilterPushdownPhase};
+use datafusion::physical_plan::filter_pushdown::{
+    ChildPushdownResult, FilterDescription, FilterPushdownPhase, FilterPushdownPropagation,
+    PushedDown,
+};
 use datafusion::physical_plan::metrics::{BaselineMetrics, ExecutionPlanMetricsSet, MetricsSet};
 use datafusion::physical_plan::statistics::{ChildStats, StatisticsArgs};
 use datafusion::physical_plan::{
@@ -45,6 +48,7 @@ use futures::stream::{Stream, StreamExt};
 
 use super::plan::KernelScanPlan;
 use super::runtime_filter::RuntimeScanFilePruner;
+use crate::datafile::rebase;
 use crate::delta_datafusion::file_id::file_id_field;
 use crate::kernel::ARROW_HANDLER;
 use crate::kernel::arrow::engine_ext::ExpressionEvaluatorExt;
@@ -106,10 +110,13 @@ pub(super) struct DeletionVectorEntry {
 ///
 /// # Data Flow
 ///
-/// 1. Inner [`input`](Self::input) plan reads raw Parquet data
+/// 1. Inner [`input`](Self::input) plan reads Parquet data. It converts Spark LEGACY
+///    DATE/TIMESTAMP values per file while it decodes them, see [`crate::datafile::rebase`]
 /// 2. Deletion vectors filter rows by physical position
-/// 3. Per-file [`transforms`](Self::transforms) convert physical to logical schema
-/// 4. Result is cast to the projected scan contract's result schema
+/// 3. Deletion vector scans, which cannot convert inside the Parquet source, convert the decoded
+///    LEGACY values here, per file
+/// 4. Per-file [`transforms`](Self::transforms) convert physical to logical schema
+/// 5. Result is cast to the projected scan contract's result schema
 #[derive(Clone, Debug)]
 pub struct DeltaScanExec {
     scan_plan: Arc<KernelScanPlan>,
@@ -133,6 +140,14 @@ pub struct DeltaScanExec {
     partition_stats: HashMap<String, ColumnStatistics>,
     /// Selects the files to read when the scan starts, see [`super::RuntimeFileFilter`].
     file_pruner: Option<Arc<RuntimeScanFilePruner>>,
+    /// Set when Spark LEGACY values are converted while they are read, per file, see
+    /// [`Self::with_datetime_rebase`].
+    rebases_datetimes: bool,
+    /// The scan stream converts the decoded batches itself, see [`Self::with_datetime_rebase`].
+    rebase_after_decode: bool,
+    /// Fault injection for tests: the scan streams convert nothing.
+    #[cfg(test)]
+    skip_decoded_rebase: bool,
 }
 
 impl DisplayAs for DeltaScanExec {
@@ -195,6 +210,10 @@ impl DeltaScanExec {
             file_id_column,
             properties,
             file_pruner: None,
+            rebases_datetimes: false,
+            rebase_after_decode: false,
+            #[cfg(test)]
+            skip_decoded_rebase: false,
         }
     }
 
@@ -202,6 +221,36 @@ impl DeltaScanExec {
     /// first polled, so that predicates set until then can skip files.
     pub(super) fn with_file_pruner(mut self, pruner: Option<Arc<RuntimeScanFilePruner>>) -> Self {
         self.file_pruner = pruner;
+        self
+    }
+
+    /// Mark that Spark LEGACY values are converted while the scan reads them (see
+    /// [`crate::datafile::rebase`]), and share the coverage tokens of its files.
+    ///
+    /// The values are logical from there on, but Parquet pruning and row filters run per file
+    /// against what the file holds, so filters on those columns are never reported as fully
+    /// handled below: the parent filter stays above this scan.
+    ///
+    /// Normally the Parquet input converts, through each file's expression adapter, and the
+    /// coverage guard above each scan checks that no LEGACY file went unconverted. With
+    /// `after_decode` this scan converts the decoded batches of each file itself. DataFusion's
+    /// opener builds the schema it hands the per-file expression adapter with `Schema::new` when
+    /// a scan has virtual columns (`append_fields` in `datafusion-datasource-parquet` 56.0.0
+    /// `opener/mod.rs`), which drops the schema metadata that carries the file key. Deletion
+    /// vector scans read the physical row position as a virtual column. The planner gives such a
+    /// scan no column statistics for these columns, so the Parquet source has no constant to
+    /// substitute and every value converted here was decoded from a file.
+    pub(super) fn with_datetime_rebase(mut self, rebases: bool, after_decode: bool) -> Self {
+        self.rebases_datetimes = rebases;
+        self.rebase_after_decode = rebases && after_decode;
+        self
+    }
+
+    /// Fault injection for tests: the scan streams convert nothing, so the coverage guard has to
+    /// fire.
+    #[cfg(test)]
+    pub(super) fn with_skipped_decoded_rebase(mut self) -> Self {
+        self.skip_decoded_rebase = true;
         self
     }
 
@@ -269,6 +318,9 @@ impl DeltaScanExec {
                     file_filter_id,
                     observed,
                 );
+            }
+            if let Some(guard) = plan.downcast_ref::<rebase::RebaseCoverageExec>() {
+                return visit(guard.input(), expected, sources, file_filter_id, observed);
             }
             if let Some(union) = plan.downcast_ref::<UnionExec>() {
                 for input in union.inputs() {
@@ -547,6 +599,30 @@ impl ExecutionPlan for DeltaScanExec {
             }
         }
 
+        // A scan that converts the decoded batches itself has a tracker for this run, which the
+        // coverage guards above its Parquet scans share through the context of the run. The
+        // tracker is made, with its generation, before the input is executed.
+        let (tracker, context) = if self.rebase_after_decode {
+            let tracker = rebase::CoverageTracker::new();
+            let session_config = context
+                .session_config()
+                .clone()
+                .with_extension(Arc::clone(&tracker));
+            let context = Arc::new(TaskContext::new(
+                context.task_id(),
+                context.session_id(),
+                session_config,
+                context.scalar_functions().clone(),
+                context.higher_order_functions().clone(),
+                context.aggregate_functions().clone(),
+                context.window_functions().clone(),
+                context.runtime_env(),
+            ));
+            (Some(tracker), context)
+        } else {
+            (None, context)
+        };
+
         // Some inputs open all files as soon as they are executed. With a file pruner, execute
         // the input at the first poll, after the pruner has set the kept files in the input's
         // predicate.
@@ -563,7 +639,6 @@ impl ExecutionPlan for DeltaScanExec {
             }
             None => self.input.execute(partition, context)?,
         };
-
         Ok(Box::pin(DeltaScanStream {
             scan_plan: Arc::clone(&self.scan_plan),
             kernel_type: Arc::clone(self.scan_plan.scan.logical_schema()).into(),
@@ -571,6 +646,9 @@ impl ExecutionPlan for DeltaScanExec {
             baseline_metrics: BaselineMetrics::new(&self.metrics, partition),
             transforms: Arc::clone(&self.transforms),
             entries: self.dv_state.entries().cloned(),
+            rebase_after_decode: tracker,
+            #[cfg(test)]
+            skip_decoded_rebase: self.skip_decoded_rebase,
             public_file_ids: Arc::clone(&self.public_file_ids),
             input_file_id_column: self.input_file_id_column.clone(),
             file_id_column: self.file_id_column.clone(),
@@ -694,6 +772,39 @@ impl ExecutionPlan for DeltaScanExec {
         }
     }
 
+    fn handle_child_pushdown_result(
+        &self,
+        _phase: FilterPushdownPhase,
+        child_pushdown_result: ChildPushdownResult,
+        _config: &ConfigOptions,
+    ) -> Result<FilterPushdownPropagation<Arc<dyn ExecutionPlan>>> {
+        let input_schema = self.input.schema();
+        let filters = child_pushdown_result
+            .parent_filters
+            .iter()
+            .map(|result| {
+                let references_rebased_column = self.rebases_datetimes
+                    && collect_columns(&result.filter).iter().any(|column| {
+                        input_schema
+                            .field_with_name(column.name())
+                            .is_ok_and(|field| {
+                                rebase::data_type_contains_rebaseable_datetime(field.data_type())
+                            })
+                    });
+                if references_rebased_column {
+                    // The child may keep this predicate for pruning, but whether the parent filter
+                    // is dropped must not depend on how a Parquet reader applies it per file.
+                    PushedDown::No
+                } else {
+                    result.all()
+                }
+            })
+            .collect();
+        Ok(FilterPushdownPropagation::with_parent_pushdown_result(
+            filters,
+        ))
+    }
+
     fn apply_expressions(
         &self,
         _expr_rewriter: &mut dyn FnMut(
@@ -736,6 +847,12 @@ struct DeltaScanStream {
     file_id_column: Option<String>,
     /// Row index field included in projected output.
     row_index_field: Option<FieldRef>,
+    /// Per-file coverage tokens of a scan that converts here, see
+    /// [`DeltaScanExec::with_datetime_rebase`].
+    rebase_after_decode: Option<Arc<rebase::CoverageTracker>>,
+    /// Fault injection for tests: convert nothing.
+    #[cfg(test)]
+    skip_decoded_rebase: bool,
     /// Per file ordinal state for this execution partition.
     ///
     /// `DataSourceExec` assigns whole `PartitionedFile`s to file groups. Each physical file has
@@ -822,6 +939,26 @@ impl DeltaScanStream {
             batch
         };
         batch.remove_column(file_id_idx);
+
+        if let Some(tracker) = &self.rebase_after_decode {
+            // The rows of this file came from one open of it in this run. Having no record of
+            // that open is an error, not a file with nothing to convert.
+            let coverage = tracker.decoded_open(&file_id)?;
+            if let Some(spec) = coverage.spec() {
+                #[cfg(test)]
+                let skip = self.skip_decoded_rebase;
+                #[cfg(not(test))]
+                let skip = false;
+                if !skip {
+                    // Claim the file immediately before converting it.
+                    coverage.claim_for_decoded_batches();
+                    batch =
+                        rebase::rebase_record_batch(batch, spec).map_err(DataFusionError::from)?;
+                }
+                // A LEGACY file that nobody converted must not be returned.
+                coverage.ensure_claimed()?;
+            }
+        }
 
         let result = if let Some(transform) = self.transforms.get(&file_id) {
             let evaluator = ARROW_HANDLER
@@ -1095,6 +1232,21 @@ mod tests {
         },
         test_utils::{TestResult, TestTables, open_fs_path},
     };
+
+    fn data_source_exec(plan: &Arc<dyn ExecutionPlan>) -> &DataSourceExec {
+        if let Some(source) = plan.downcast_ref::<DataSourceExec>() {
+            source
+        } else if let Some(coalesce) = plan.downcast_ref::<CoalescePartitionsExec>() {
+            data_source_exec(coalesce.input())
+        } else if let Some(guard) = plan.downcast_ref::<rebase::RebaseCoverageExec>() {
+            data_source_exec(guard.input())
+        } else {
+            panic!(
+                "fixture must contain one DataSourceExec, found {}",
+                plan.name()
+            )
+        }
+    }
 
     #[tokio::test]
     async fn test_scan_nested() -> TestResult {
@@ -1939,10 +2091,7 @@ mod tests {
         let exec = scan
             .downcast_ref::<DeltaScanExec>()
             .expect("planner must return DeltaScanExec");
-        let source_exec = exec
-            .input
-            .downcast_ref::<DataSourceExec>()
-            .expect("fixture must produce one DataSourceExec");
+        let source_exec = data_source_exec(&exec.input);
         let config = source_exec
             .data_source()
             .downcast_ref::<FileScanConfig>()
@@ -1979,6 +2128,8 @@ mod tests {
         );
 
         let rebuilt: Arc<dyn ExecutionPlan> = DataSourceExec::from_data_source(config.clone());
+        // The datetime conversion lives in the file source's expression adapter, which a rebuilt
+        // scan over the same config keeps.
         assert!(
             Arc::new(exec.clone())
                 .with_new_children(vec![rebuilt])
@@ -2075,10 +2226,7 @@ mod tests {
         let exec = scan
             .downcast_ref::<DeltaScanExec>()
             .expect("planner must return DeltaScanExec");
-        let source_exec = exec
-            .input
-            .downcast_ref::<DataSourceExec>()
-            .expect("fixture must produce one DataSourceExec");
+        let source_exec = data_source_exec(&exec.input);
         let source_config = source_exec
             .data_source()
             .downcast_ref::<FileScanConfig>()
@@ -2123,7 +2271,10 @@ mod tests {
             ])
             .with_output_partitioning(Some(Partitioning::UnknownPartitioning(2)))
             .build();
-        let grouped_input = DataSourceExec::from_data_source(grouped_config);
+        // The rewritten scan keeps its coverage guard, as the planner put it above the scan.
+        let grouped_input = Arc::new(rebase::RebaseCoverageExec::new(
+            DataSourceExec::from_data_source(grouped_config),
+        )) as Arc<dyn ExecutionPlan>;
 
         let mut entries = exec.dv_state.entries().unwrap().as_ref().clone();
         let duplicate_entry = entries
@@ -2909,6 +3060,8 @@ mod tests {
             baseline_metrics: BaselineMetrics::new(&ExecutionPlanMetricsSet::new(), 0),
             transforms: Arc::new(HashMap::new()),
             entries,
+            rebase_after_decode: None,
+            skip_decoded_rebase: false,
             public_file_ids: Arc::new(public_file_ids),
             input_file_id_column,
             file_id_column,
