@@ -34,9 +34,8 @@ use datafusion::{
         internal_datafusion_err, plan_err, stats::Precision,
     },
     datasource::physical_plan::{
-        ParquetSource,
-        parquet::{CachedParquetFileReaderFactory, metadata::DFParquetMetadata},
-        wrap_partition_type_in_dict, wrap_partition_value_in_dict,
+        ParquetSource, parquet::metadata::DFParquetMetadata, wrap_partition_type_in_dict,
+        wrap_partition_value_in_dict,
     },
     error::DataFusionError,
     execution::{
@@ -83,6 +82,7 @@ pub(crate) use self::plan::{KernelScanPlan, ProjectedScanContract, supports_filt
 use self::replay::{ScanFileContext, ScanFileStream};
 pub(crate) use self::runtime_filter::RuntimeFileFilter;
 use self::runtime_filter::RuntimeScanFilePruner;
+use self::tail_reader::TailRetainingReaderFactory;
 use super::{FileSelection, ResolvedFileSelection};
 use crate::{
     DeltaTableError,
@@ -100,6 +100,7 @@ mod exec_meta;
 mod plan;
 mod replay;
 mod runtime_filter;
+mod tail_reader;
 
 type ScanMetadataStream = Pin<Box<dyn Stream<Item = Result<ScanMetadata, DeltaTableError>> + Send>>;
 type PublicFileIdMap = HashMap<String, String>;
@@ -979,7 +980,7 @@ async fn get_read_plan(
         let store = state.runtime_env().object_store(&store_url)?;
         let metadata_cache = scan_cache
             .unwrap_or_else(|| state.runtime_env().cache_manager.get_file_metadata_cache());
-        let reader_factory = Arc::new(CachedParquetFileReaderFactory::new(store, metadata_cache));
+        let reader_factory = Arc::new(TailRetainingReaderFactory::new(store, metadata_cache));
 
         // NOTE: In the "next" provider, DataFusion's Parquet scan partition fields are file-id
         // only. Delta partition columns/values are injected via kernel transforms and handled

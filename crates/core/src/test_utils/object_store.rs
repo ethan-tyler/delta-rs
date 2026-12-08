@@ -256,6 +256,190 @@ impl ObjectStore for RecordingObjectStore {
     }
 }
 
+/// Counters shared by every clone of a [`CountingObjectStore`].
+#[derive(Debug, Default)]
+pub(crate) struct RequestCounters {
+    requests: std::sync::Mutex<Vec<(String, Option<Range<u64>>)>>,
+    bytes: std::sync::atomic::AtomicU64,
+    in_flight: std::sync::atomic::AtomicUsize,
+    max_in_flight: std::sync::atomic::AtomicUsize,
+}
+
+impl RequestCounters {
+    /// Number of GET requests issued for `.parquet` data files.
+    pub(crate) fn parquet_gets(&self) -> usize {
+        self.parquet_requests().len()
+    }
+
+    /// Bounded byte ranges requested for `.parquet` data files (`None` is an unbounded GET).
+    pub(crate) fn parquet_requests(&self) -> Vec<(String, Option<Range<u64>>)> {
+        self.requests
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(path, _)| path.ends_with(".parquet"))
+            .cloned()
+            .collect()
+    }
+
+    /// Bytes returned by the store for all GET requests.
+    pub(crate) fn bytes(&self) -> u64 {
+        self.bytes.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    /// Highest number of GET requests that were in flight at the same time.
+    pub(crate) fn max_in_flight(&self) -> usize {
+        self.max_in_flight.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    /// Forget everything recorded so far.
+    pub(crate) fn reset(&self) {
+        self.requests.lock().unwrap().clear();
+        self.bytes.store(0, std::sync::atomic::Ordering::SeqCst);
+        self.max_in_flight
+            .store(0, std::sync::atomic::Ordering::SeqCst);
+    }
+}
+
+/// Object store wrapper that counts every GET request, the bytes it returns and the maximum
+/// number of requests in flight. `get_ranges` is split like the default implementation of the
+/// trait (coalescing within 1 MiB, up to 10 requests in parallel) so that each recorded
+/// request corresponds to one request a remote store would see. A fixed latency makes
+/// overlapping requests observable.
+pub(crate) struct CountingObjectStore {
+    inner: ObjectStoreRef,
+    counters: Arc<RequestCounters>,
+    latency: std::time::Duration,
+}
+
+impl CountingObjectStore {
+    pub(crate) fn new(inner: ObjectStoreRef, latency: std::time::Duration) -> Self {
+        Self {
+            inner,
+            counters: Arc::new(RequestCounters::default()),
+            latency,
+        }
+    }
+
+    pub(crate) fn counters(&self) -> Arc<RequestCounters> {
+        Arc::clone(&self.counters)
+    }
+}
+
+impl Display for CountingObjectStore {
+    fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
+        write!(f, "CountingObjectStore({})", self.inner)
+    }
+}
+
+impl Debug for CountingObjectStore {
+    fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
+        Debug::fmt(&self.inner, f)
+    }
+}
+
+#[async_trait::async_trait]
+impl ObjectStore for CountingObjectStore {
+    async fn put_opts(
+        &self,
+        location: &Path,
+        payload: PutPayload,
+        opts: PutOptions,
+    ) -> object_store::Result<PutResult> {
+        self.inner.put_opts(location, payload, opts).await
+    }
+
+    async fn put_multipart_opts(
+        &self,
+        location: &Path,
+        opts: PutMultipartOptions,
+    ) -> object_store::Result<Box<dyn MultipartUpload>> {
+        self.inner.put_multipart_opts(location, opts).await
+    }
+
+    async fn get_opts(
+        &self,
+        location: &Path,
+        options: GetOptions,
+    ) -> object_store::Result<GetResult> {
+        use std::sync::atomic::Ordering::SeqCst;
+        if !options.head {
+            let range = match &options.range {
+                Some(ObjectStoreGetRange::Bounded(r)) => Some(r.clone()),
+                _ => None,
+            };
+            self.counters
+                .requests
+                .lock()
+                .unwrap()
+                .push((location.to_string(), range));
+        }
+        let head = options.head;
+        let now = self.counters.in_flight.fetch_add(1, SeqCst) + 1;
+        self.counters.max_in_flight.fetch_max(now, SeqCst);
+        if !self.latency.is_zero() {
+            tokio::time::sleep(self.latency).await;
+        }
+        let result = self.inner.get_opts(location, options).await;
+        self.counters.in_flight.fetch_sub(1, SeqCst);
+        if let Ok(res) = &result
+            && !head
+        {
+            self.counters
+                .bytes
+                .fetch_add(res.range.end - res.range.start, SeqCst);
+        }
+        result
+    }
+
+    async fn get_ranges(
+        &self,
+        location: &Path,
+        ranges: &[Range<u64>],
+    ) -> object_store::Result<Vec<Bytes>> {
+        use object_store::ObjectStoreExt as _;
+        object_store::coalesce_ranges(
+            ranges,
+            |range| self.get_range(location, range),
+            object_store::OBJECT_STORE_COALESCE_DEFAULT,
+        )
+        .await
+    }
+
+    fn delete_stream(
+        &self,
+        locations: BoxStream<'static, object_store::Result<Path>>,
+    ) -> BoxStream<'static, object_store::Result<Path>> {
+        self.inner.delete_stream(locations)
+    }
+
+    fn list(&self, prefix: Option<&Path>) -> BoxStream<'static, object_store::Result<ObjectMeta>> {
+        self.inner.list(prefix)
+    }
+
+    async fn list_with_delimiter(&self, prefix: Option<&Path>) -> object_store::Result<ListResult> {
+        self.inner.list_with_delimiter(prefix).await
+    }
+
+    async fn copy_opts(
+        &self,
+        from: &Path,
+        to: &Path,
+        options: CopyOptions,
+    ) -> object_store::Result<()> {
+        self.inner.copy_opts(from, to, options).await
+    }
+
+    async fn rename_opts(
+        &self,
+        from: &Path,
+        to: &Path,
+        options: RenameOptions,
+    ) -> object_store::Result<()> {
+        self.inner.rename_opts(from, to, options).await
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
