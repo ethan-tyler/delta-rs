@@ -1416,11 +1416,48 @@ mod tests {
     use reqwest_middleware::ClientWithMiddleware;
     use serde_json::json;
     use std::collections::HashMap;
+    use std::ffi::OsString;
     use std::sync::{Arc, Mutex, OnceLock};
 
+    // Tests that read or modify UNITY_CREDENTIAL_OPERATION must hold this lock:
+    // test_env_with_storage_options_override,
+    // test_uc_open_default_credentials_fall_back_to_read, and
+    // test_catalog_managed_open_default_credentials_fall_back_to_read.
     fn credential_operation_env_lock() -> &'static tokio::sync::Mutex<()> {
         static LOCK: OnceLock<tokio::sync::Mutex<()>> = OnceLock::new();
         LOCK.get_or_init(|| tokio::sync::Mutex::new(()))
+    }
+
+    struct EnvVarRestoreGuard {
+        saved: [(&'static str, Option<OsString>); 3],
+    }
+
+    impl EnvVarRestoreGuard {
+        fn capture() -> Self {
+            Self {
+                saved: [
+                    (
+                        "UNITY_CREDENTIAL_OPERATION",
+                        std::env::var_os("UNITY_CREDENTIAL_OPERATION"),
+                    ),
+                    ("DATABRICKS_HOST", std::env::var_os("DATABRICKS_HOST")),
+                    ("DATABRICKS_TOKEN", std::env::var_os("DATABRICKS_TOKEN")),
+                ],
+            }
+        }
+    }
+
+    impl Drop for EnvVarRestoreGuard {
+        fn drop(&mut self) {
+            for (name, value) in &self.saved {
+                unsafe {
+                    match value {
+                        Some(value) => std::env::set_var(name, value),
+                        None => std::env::remove_var(name),
+                    }
+                }
+            }
+        }
     }
 
     fn mock_storage_options(
@@ -1660,6 +1697,7 @@ mod tests {
     #[tokio::test]
     async fn test_env_with_storage_options_override() {
         let _guard = credential_operation_env_lock().lock().await;
+        let _env_guard = EnvVarRestoreGuard::capture();
         unsafe {
             std::env::set_var("DATABRICKS_HOST", "https://env.databricks.com");
             std::env::set_var("DATABRICKS_TOKEN", "env_token");
@@ -1689,12 +1727,6 @@ mod tests {
         );
         assert_eq!(builder.bearer_token, Some("env_token".to_string()));
         assert_eq!(builder.credential_operation, "read_write");
-
-        unsafe {
-            std::env::remove_var("DATABRICKS_HOST");
-            std::env::remove_var("DATABRICKS_TOKEN");
-            std::env::remove_var("UNITY_CREDENTIAL_OPERATION");
-        }
     }
 
     #[test]
