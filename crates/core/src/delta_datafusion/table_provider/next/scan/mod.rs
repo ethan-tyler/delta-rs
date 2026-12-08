@@ -2697,6 +2697,198 @@ mod tests {
         installed
     }
 
+    async fn same_bucket_table_fixture(
+        log_store: &LogStoreRef,
+        column: crate::kernel::StructField,
+        file: (Vec<u8>, crate::kernel::Add),
+    ) -> TestResult {
+        let table = crate::operations::create::CreateBuilder::new()
+            .with_log_store(log_store.clone())
+            .with_columns(vec![column])
+            .await?;
+        upload_commit_provider_fixture(&table, log_store.clone(), [file]).await?;
+        Ok(())
+    }
+
+    /// Returns the object store URL and Parquet predicate presence of every Parquet scan in `plan`.
+    fn parquet_scans(plan: &Arc<dyn ExecutionPlan>) -> TestResult<Vec<(ObjectStoreUrl, bool)>> {
+        let mut scans = Vec::new();
+        plan.apply(|node| {
+            if let Some(source) = node.downcast_ref::<DataSourceExec>()
+                && let Some((config, parquet)) = source.downcast_to_file_source::<ParquetSource>()
+            {
+                scans.push((config.object_store_url.clone(), parquet.filter().is_some()));
+            }
+            Ok(datafusion::common::tree_node::TreeNodeRecursion::Continue)
+        })?;
+        Ok(scans)
+    }
+
+    /// With `log_stats`, the Delta log holds the logical `min == max` statistics of the file, so
+    /// the Parquet scan substitutes a constant for `d` and never decodes it. Without them the
+    /// scan decodes the raw Julian value, which needs both predicate neutralisation and rebasing.
+    async fn assert_spark_legacy_rebase_through_table_object_stores(log_stats: bool) -> TestResult {
+        let legacy_log = memory_log_store(Arc::new(InMemory::new()), "legacy");
+        let other_log = memory_log_store(Arc::new(InMemory::new()), "other");
+
+        // Spark LEGACY file: the raw hybrid day count -354_221 reads as 1000-03-06 when it is
+        // not rebased, while Spark (and the log stats) hold the corrected 1000-03-01.
+        let schema = Arc::new(Schema::new(vec![Field::new("d", DataType::Date32, true)]));
+        let batch = RecordBatch::try_new(
+            Arc::clone(&schema),
+            vec![Arc::new(Date32Array::from(vec![-354_221]))],
+        )?;
+        let properties = WriterProperties::builder()
+            .set_key_value_metadata(Some(vec![
+                KeyValue::new("org.apache.spark.version".into(), Some("4.2.0".into())),
+                KeyValue::new("org.apache.spark.legacyDateTime".into(), Some("".into())),
+                KeyValue::new("org.apache.spark.timeZone".into(), Some("UTC".into())),
+            ]))
+            .set_statistics_enabled(EnabledStatistics::Page)
+            .set_max_row_group_row_count(Some(1))
+            .build();
+        let mut legacy_bytes = Vec::new();
+        let mut writer = ArrowWriter::try_new(&mut legacy_bytes, schema, Some(properties))?;
+        writer.write(&batch)?;
+        writer.close()?;
+        same_bucket_table_fixture(
+            &legacy_log,
+            crate::kernel::StructField::new(
+                "d",
+                crate::kernel::DataType::Primitive(crate::kernel::PrimitiveType::Date),
+                true,
+            ),
+            (
+                legacy_bytes,
+                crate::kernel::Add {
+                    path: "legacy.parquet".into(),
+                    data_change: true,
+                    stats: log_stats.then(|| {
+                        r#"{"numRecords":1,"minValues":{"d":"1000-03-01"},"maxValues":{"d":"1000-03-01"},"nullCount":{"d":0}}"#
+                            .into()
+                    }),
+                    ..Default::default()
+                },
+            ),
+        )
+        .await?;
+
+        let other_schema = Arc::new(Schema::new(vec![Field::new("id", DataType::Int64, true)]));
+        let other_batch =
+            RecordBatch::try_new(other_schema, vec![Arc::new(Int64Array::from(vec![1, 2]))])?;
+        same_bucket_table_fixture(
+            &other_log,
+            crate::kernel::StructField::new(
+                "id",
+                crate::kernel::DataType::Primitive(crate::kernel::PrimitiveType::Long),
+                true,
+            ),
+            (
+                write_arrow_test_parquet(&other_batch, vec![])?,
+                crate::kernel::Add {
+                    path: "other.parquet".into(),
+                    data_change: true,
+                    ..Default::default()
+                },
+            ),
+        )
+        .await?;
+        // Like a real table handle, a loaded `DeltaTable` hands its provider the replayed snapshot,
+        // so scan planning does not re-read either log through the one physical URL that both
+        // tables share. Only the Parquet reads then depend on per-table routing.
+        let mut legacy_table = crate::DeltaTable::new(legacy_log.clone());
+        legacy_table.load().await?;
+        let legacy_provider = legacy_table.table_provider().await?;
+        let mut other_table = crate::DeltaTable::new(other_log.clone());
+        other_table.load().await?;
+        let other_provider = other_table.table_provider().await?;
+
+        for legacy_first in [true, false] {
+            let ctx = create_session().into_inner();
+            let state = ctx.state();
+            let order = if legacy_first {
+                [&legacy_log, &other_log]
+            } else {
+                [&other_log, &legacy_log]
+            };
+            for log_store in order {
+                state.ensure_object_store_registered(log_store.as_ref())?;
+            }
+            ctx.register_table("legacy", Arc::clone(&legacy_provider))?;
+            ctx.register_table("other", Arc::clone(&other_provider))?;
+            assert!(TableObjectStore::try_new(legacy_log.as_ref(), &state)?.is_some());
+
+            // No filter, so nothing else can hide a value that was not rebased.
+            let all = ctx.sql("SELECT d FROM legacy").await?.collect().await?;
+            assert_batches_sorted_eq!(
+                [
+                    "+------------+",
+                    "| d          |",
+                    "+------------+",
+                    "| 1000-03-01 |",
+                    "+------------+"
+                ],
+                &all
+            );
+
+            let corrected = "SELECT d FROM legacy WHERE d = DATE '1000-03-01'";
+            let batches = ctx.sql(corrected).await?.collect().await?;
+            assert_batches_sorted_eq!(
+                [
+                    "+------------+",
+                    "| d          |",
+                    "+------------+",
+                    "| 1000-03-01 |",
+                    "+------------+"
+                ],
+                &batches
+            );
+            let raw = ctx
+                .sql("SELECT d FROM legacy WHERE d = DATE '1000-03-06'")
+                .await?
+                .collect()
+                .await?;
+            assert_eq!(raw.iter().map(RecordBatch::num_rows).sum::<usize>(), 0);
+            let joined = ctx
+                .sql(
+                    "SELECT l.d, o.id FROM legacy l CROSS JOIN other o \
+                     WHERE l.d = DATE '1000-03-01'",
+                )
+                .await?
+                .collect()
+                .await?;
+            assert_batches_sorted_eq!(
+                [
+                    "+------------+----+",
+                    "| d          | id |",
+                    "+------------+----+",
+                    "| 1000-03-01 | 1  |",
+                    "| 1000-03-01 | 2  |",
+                    "+------------+----+",
+                ],
+                &joined
+            );
+
+            let plan = ctx.sql(corrected).await?.create_physical_plan().await?;
+            let scans = parquet_scans(&plan)?;
+            let table_store_url = TableObjectStoreRegistry::try_new(legacy_log.as_ref())?
+                .table_url()
+                .clone();
+            assert_eq!(
+                scans,
+                vec![(table_store_url, true)],
+                "the rebased scan must read through the table-scoped store with a Parquet predicate"
+            );
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_spark_legacy_rebase_through_table_object_stores() -> TestResult {
+        assert_spark_legacy_rebase_through_table_object_stores(true).await?;
+        assert_spark_legacy_rebase_through_table_object_stores(false).await
+    }
+
     /// A table with one Spark LEGACY data file that has a deletion vector deleting `deleted_row`.
     /// `stats` is the JSON of the file's Delta-log statistics. With `pruning_friendly` the file has
     /// page-level statistics, bloom filters and one row group per row.
