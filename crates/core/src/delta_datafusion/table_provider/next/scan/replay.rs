@@ -40,6 +40,11 @@ use crate::{
     },
 };
 
+// Eight loaders preserve useful overlap for high-latency DV reads while putting a small,
+// fixed cap on dedicated threads. This stays above the four-loader concurrency floor without
+// letting loader count grow with the number of files.
+const MAX_CONCURRENT_DV_LOADS: usize = 8;
+
 #[derive(Debug)]
 pub(crate) struct ReplayStats {
     pub(crate) num_scanned: usize,
@@ -104,8 +109,6 @@ impl<'a, S> ScanFileStream<'a, S> {
     pub(crate) async fn load_deletion_vectors(
         &mut self,
     ) -> DeltaResult<Vec<(Url, Option<Vec<bool>>, Option<u64>, i64)>> {
-        const MAX_CONCURRENT_DV_LOADS: usize = 2;
-
         let loads = std::mem::take(&mut self.dv_loads);
         if loads.is_empty() {
             return Ok(Vec::new());
@@ -120,15 +123,20 @@ impl<'a, S> ScanFileStream<'a, S> {
         // The synchronous storage bridge can delegate I/O to the runtime's blocking pool.
         // Dedicated workers keep that pool free while outer DV loads wait for storage.
         let (tx, mut rx) = tokio::sync::mpsc::channel(worker_count);
+        let cancelled = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let mut workers = Vec::with_capacity(worker_count);
         for queue in work {
             let engine = Arc::clone(&self.engine);
             let table_root = self.table_root.clone();
             let tx = tx.clone();
+            let cancelled = Arc::clone(&cancelled);
             let worker = std::thread::Builder::new()
                 .name("deletion-vector-loader".into())
                 .spawn(move || {
                     for load in queue {
+                        if cancelled.load(std::sync::atomic::Ordering::Acquire) {
+                            break;
+                        }
                         let result = load
                             .dv_info
                             .get_selection_vector(engine.as_ref(), &table_root)
@@ -136,7 +144,14 @@ impl<'a, S> ScanFileStream<'a, S> {
                                 (load.file_url, selection, load.num_records, load.cardinality)
                             })
                             .map_err(DeltaTableError::from);
+                        let failed = result.is_err();
+                        if failed {
+                            cancelled.store(true, std::sync::atomic::Ordering::Release);
+                        }
                         if tx.blocking_send(result).is_err() {
+                            break;
+                        }
+                        if failed {
                             break;
                         }
                     }
