@@ -9,9 +9,7 @@
 #[cfg(feature = "cloud")]
 use ::object_store::RetryConfig;
 use object_store::{ObjectStore, path::Path, prefix::PrefixStore};
-use std::any::{Any, TypeId};
 use std::collections::HashMap;
-use std::sync::{Arc, Mutex};
 
 use super::storage::{CertificateConfig, LimitConfig};
 use super::{IORuntime, storage::runtime::RuntimeConfig};
@@ -98,7 +96,7 @@ where
 ///
 /// Aggregates the optional dedicated IO runtime, retry/limit/certificate settings and the raw
 /// passthrough options used to build the underlying [`ObjectStore`].
-#[derive(Default, Clone)]
+#[derive(Default, Debug, Clone)]
 pub struct StorageConfig {
     /// Runtime configuration.
     ///
@@ -132,51 +130,9 @@ pub struct StorageConfig {
     /// Since we remove properties during processing, but downstream integrations may
     /// use them for their own purposes, we keep a copy of the original properties.
     pub raw: HashMap<String, String>,
-
-    /// One-shot state shared by the object-store and log-store factories participating in the
-    /// same storage construction. This is deliberately not a process-wide cache: clones made
-    /// during one construction share it, and it is dropped with that construction.
-    factory_state: Arc<Mutex<HashMap<TypeId, Box<dyn Any + Send + Sync>>>>,
-}
-
-impl std::fmt::Debug for StorageConfig {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        let mut debug = f.debug_struct("StorageConfig");
-        debug.field("runtime", &self.runtime);
-        #[cfg(feature = "cloud")]
-        debug.field("retry", &self.retry);
-        debug
-            .field("limit", &self.limit)
-            .field("certificate", &self.certificate)
-            .field("unknown_properties", &self.unknown_properties)
-            .field("raw", &self.raw)
-            .finish_non_exhaustive()
-    }
 }
 
 impl StorageConfig {
-    /// Pass one typed value from an object-store factory to the log-store factory in the same
-    /// storage construction.
-    #[doc(hidden)]
-    pub fn set_factory_state<T: Any + Send + Sync>(&self, state: T) {
-        self.factory_state
-            .lock()
-            .expect("storage factory state mutex poisoned")
-            .insert(TypeId::of::<T>(), Box::new(state));
-    }
-
-    /// Consume typed state previously set during the same storage construction.
-    #[doc(hidden)]
-    pub fn take_factory_state<T: Any + Send + Sync>(&self) -> Option<T> {
-        self.factory_state
-            .lock()
-            .expect("storage factory state mutex poisoned")
-            .remove(&TypeId::of::<T>())?
-            .downcast::<T>()
-            .ok()
-            .map(|state| *state)
-    }
-
     /// Wrap an object store with additional layers of functionality.
     ///
     /// Depending on the configuration, the following layers may be added:
