@@ -1404,10 +1404,11 @@ mod tests {
     use arrow::array::AsArray;
     use arrow_array::{Array, ArrayRef};
     use arrow_array::{
-        BinaryArray, BinaryViewArray, Int32Array, Int64Array, RecordBatch, RecordBatchOptions,
-        StringArray, StringViewArray, StructArray,
+        BinaryArray, BinaryViewArray, Date32Array, Int32Array, Int64Array, RecordBatch,
+        RecordBatchOptions, StringArray, StringViewArray, StructArray, TimestampMicrosecondArray,
+        TimestampMillisecondArray,
     };
-    use arrow_schema::{ArrowError, DataType, Field, Fields, Schema};
+    use arrow_schema::{ArrowError, DataType, Field, Fields, Schema, TimeUnit};
     use datafusion::{
         common::tree_node::TreeNode,
         datasource::TableProvider,
@@ -1415,7 +1416,7 @@ mod tests {
         physical_plan::collect,
         prelude::{SessionContext, col, lit},
     };
-    use delta_kernel::FileMeta;
+    use delta_kernel::{FileMeta, table_features::ColumnMappingMode};
     use object_store::{ObjectStore, ObjectStoreExt as _, memory::InMemory, path::Path};
     use parquet::arrow::ArrowWriter;
     use parquet::data_type::{Int32Type, Int64Type, Int96, Int96Type};
@@ -1530,6 +1531,20 @@ mod tests {
         })
     }
 
+    fn write_arrow_test_parquet(
+        batch: &RecordBatch,
+        metadata: Vec<KeyValue>,
+    ) -> TestResult<Vec<u8>> {
+        let properties = WriterProperties::builder()
+            .set_key_value_metadata(Some(metadata))
+            .build();
+        let mut buffer = Vec::new();
+        let mut writer = ArrowWriter::try_new(&mut buffer, batch.schema(), Some(properties))?;
+        writer.write(batch)?;
+        writer.close()?;
+        Ok(buffer)
+    }
+
     async fn create_provider_fixture_table(
         columns: Vec<crate::kernel::StructField>,
         partition_columns: &[&str],
@@ -1544,6 +1559,228 @@ mod tests {
             builder = builder.with_partition_columns(partition_columns.iter().copied());
         }
         Ok((builder.await?, log_store))
+    }
+
+    async fn discriminating_topk_fixture(
+        reverse_file_order: bool,
+    ) -> TestResult<SparkLegacyRebaseFixture> {
+        let (table, log_store) = create_provider_fixture_table(
+            vec![
+                crate::kernel::StructField::new(
+                    "kind",
+                    crate::kernel::DataType::Primitive(crate::kernel::PrimitiveType::String),
+                    false,
+                ),
+                crate::kernel::StructField::new(
+                    "d",
+                    crate::kernel::DataType::Primitive(crate::kernel::PrimitiveType::Date),
+                    false,
+                ),
+            ],
+            &["kind"],
+        )
+        .await?;
+        let schema = Arc::new(Schema::new(vec![Field::new("d", DataType::Date32, false)]));
+        let mut files = Vec::new();
+        for (kind, path, raw_day, legacy) in [
+            ("corrected-a", "a-corrected.parquet", -719_163, false),
+            ("legacy", "m-legacy.parquet", -719_164, true),
+            ("corrected-z", "z-corrected.parquet", -719_163, false),
+        ] {
+            let batch = RecordBatch::try_new(
+                Arc::clone(&schema),
+                vec![Arc::new(Date32Array::from(vec![raw_day]))],
+            )?;
+            let mut metadata = vec![KeyValue::new(
+                "org.apache.spark.version".into(),
+                Some("4.2.0".into()),
+            )];
+            if legacy {
+                metadata.extend([
+                    KeyValue::new(
+                        "org.apache.spark.legacyDateTime".into(),
+                        Some(String::new()),
+                    ),
+                    KeyValue::new("org.apache.spark.timeZone".into(), Some("UTC".into())),
+                ]);
+            }
+            files.push((
+                write_arrow_test_parquet(&batch, metadata)?,
+                crate::kernel::Add {
+                    path: path.into(),
+                    data_change: true,
+                    partition_values: std::collections::HashMap::from([(
+                        "kind".to_string(),
+                        Some(kind.to_string()),
+                    )]),
+                    ..Default::default()
+                },
+            ));
+        }
+        if reverse_file_order {
+            files.reverse();
+        }
+        upload_commit_provider_fixture(&table, log_store, files).await
+    }
+
+    async fn spark_legacy_rebase_fixture() -> TestResult<SparkLegacyRebaseFixture> {
+        const MICROS_PER_DAY: i64 = 86_400_000_000;
+        let (table, log_store) = create_provider_fixture_table(
+            vec![
+                crate::kernel::StructField::new(
+                    "kind",
+                    crate::kernel::DataType::Primitive(crate::kernel::PrimitiveType::String),
+                    false,
+                ),
+                crate::kernel::StructField::new(
+                    "d",
+                    crate::kernel::DataType::Primitive(crate::kernel::PrimitiveType::Date),
+                    true,
+                ),
+                crate::kernel::StructField::new(
+                    "ts",
+                    crate::kernel::DataType::Primitive(crate::kernel::PrimitiveType::Timestamp),
+                    true,
+                ),
+                crate::kernel::StructField::new(
+                    "ts_millis",
+                    crate::kernel::DataType::Primitive(crate::kernel::PrimitiveType::Timestamp),
+                    true,
+                ),
+                crate::kernel::StructField::new(
+                    "ntz",
+                    crate::kernel::DataType::Primitive(crate::kernel::PrimitiveType::TimestampNtz),
+                    true,
+                ),
+            ],
+            &["kind"],
+        )
+        .await?;
+
+        let raw_days = vec![
+            Some(-719_164),
+            Some(-354_221),
+            Some(-171_655),
+            Some(-141_428),
+            Some(-141_427),
+            Some(0),
+            Some(20_790),
+            None,
+        ];
+        let corrected_days = vec![
+            Some(-719_162),
+            Some(-354_226),
+            Some(-171_664),
+            Some(-141_438),
+            Some(-141_427),
+            Some(0),
+            Some(20_790),
+            None,
+        ];
+        let raw_micros = vec![
+            Some(-719_164 * MICROS_PER_DAY),
+            Some(-30_604_690_676_876_544),
+            Some(-171_655 * MICROS_PER_DAY),
+            Some(-12_219_292_800_000_001),
+            Some(-12_219_292_800_000_000),
+            Some(0),
+            Some(20_790 * MICROS_PER_DAY),
+            None,
+        ];
+        let corrected_micros = vec![
+            Some(-719_162 * MICROS_PER_DAY),
+            Some(-30_605_122_676_876_544),
+            Some(-171_664 * MICROS_PER_DAY),
+            Some(-12_220_156_800_000_001),
+            Some(-12_219_292_800_000_000),
+            Some(0),
+            Some(20_790 * MICROS_PER_DAY),
+            None,
+        ];
+
+        let mut files = Vec::new();
+        for (kind, legacy) in [("corrected", false), ("legacy", true)] {
+            let days = if legacy {
+                raw_days.clone()
+            } else {
+                corrected_days.clone()
+            };
+            let micros = if legacy {
+                raw_micros.clone()
+            } else {
+                corrected_micros.clone()
+            };
+            let millis = micros
+                .iter()
+                .map(|value| value.map(|value| value.div_euclid(1_000)))
+                .collect::<Vec<_>>();
+            let schema = Arc::new(Schema::new(vec![
+                Field::new("d", DataType::Date32, true),
+                Field::new(
+                    "ts",
+                    DataType::Timestamp(TimeUnit::Microsecond, Some("UTC".into())),
+                    true,
+                ),
+                Field::new(
+                    "ts_millis",
+                    DataType::Timestamp(TimeUnit::Millisecond, Some("UTC".into())),
+                    true,
+                ),
+                Field::new(
+                    "ntz",
+                    DataType::Timestamp(TimeUnit::Microsecond, None),
+                    true,
+                ),
+            ]));
+            let batch = RecordBatch::try_new(
+                Arc::clone(&schema),
+                vec![
+                    Arc::new(Date32Array::from(days)),
+                    Arc::new(TimestampMicrosecondArray::from(micros).with_timezone("UTC")),
+                    Arc::new(TimestampMillisecondArray::from(millis).with_timezone("UTC")),
+                    // Spark's TimestampNTZ reader deliberately does not rebase these values.
+                    Arc::new(TimestampMicrosecondArray::from(raw_micros.clone())),
+                ],
+            )?;
+            let mut metadata = vec![KeyValue::new(
+                "org.apache.spark.version".into(),
+                Some("4.2.0".into()),
+            )];
+            if legacy {
+                metadata.extend([
+                    KeyValue::new("org.apache.spark.legacyDateTime".into(), Some("".into())),
+                    KeyValue::new("org.apache.spark.timeZone".into(), Some("UTC".into())),
+                ]);
+            }
+            let properties = WriterProperties::builder()
+                .set_key_value_metadata(Some(metadata))
+                .set_statistics_enabled(EnabledStatistics::Page)
+                .set_data_page_row_count_limit(1)
+                // One value per row group ensures the raw hybrid value cannot accidentally
+                // bracket the corrected predicate literal and evade statistics pruning.
+                .set_max_row_group_row_count(Some(1))
+                .set_bloom_filter_enabled(true)
+                .build();
+            let mut buffer = Vec::new();
+            let mut writer = ArrowWriter::try_new(&mut buffer, schema, Some(properties))?;
+            writer.write(&batch)?;
+            writer.close()?;
+            let path = format!("{kind}.parquet");
+            files.push((buffer, crate::kernel::Add {
+                path,
+                data_change: true,
+                partition_values: std::collections::HashMap::from([(
+                    "kind".to_string(),
+                    Some(kind.to_string()),
+                )]),
+                // Spark writes logical (already-corrected) formatted values into Delta log stats.
+                stats: Some(format!(
+                    r#"{{"numRecords":8,"minValues":{{"kind":"{kind}","d":"0001-01-01"}},"maxValues":{{"kind":"{kind}","d":"2026-12-03"}},"nullCount":{{"kind":0,"d":1,"ts":1,"ts_millis":1,"ntz":1}}}}"#
+                )),
+                ..Default::default()
+            }));
+        }
+        upload_commit_provider_fixture(&table, log_store, files).await
     }
 
     const REBASE_TEST_RAW_DAYS: [i32; 3] = [-719_164, -171_655, -141_428];
@@ -1731,6 +1968,105 @@ mod tests {
             .collect()
     }
 
+    async fn nested_temporal_batch(
+        array: ArrayRef,
+        kernel_type: crate::kernel::DataType,
+    ) -> TestResult<RecordBatch> {
+        let store_url = Url::parse("memory:///")?;
+        let log_store =
+            crate::logstore::logstore_for(&store_url, crate::logstore::StorageConfig::default())?;
+        let table = crate::operations::create::CreateBuilder::new()
+            .with_log_store(log_store.clone())
+            .with_columns([crate::kernel::StructField::new(
+                "nested",
+                kernel_type,
+                false,
+            )])
+            .await?;
+        let schema = Arc::new(Schema::new(vec![Field::new(
+            "nested",
+            array.data_type().clone(),
+            false,
+        )]));
+        let batch = RecordBatch::try_new(Arc::clone(&schema), vec![array])?;
+        let buffer = write_arrow_test_parquet(
+            &batch,
+            vec![
+                KeyValue::new("org.apache.spark.version".into(), Some("4.2.0".into())),
+                KeyValue::new("org.apache.spark.legacyDateTime".into(), Some("".into())),
+                KeyValue::new("org.apache.spark.timeZone".into(), Some("UTC".into())),
+            ],
+        )?;
+        let fixture = upload_commit_provider_fixture(
+            &table,
+            log_store,
+            [(
+                buffer,
+                crate::kernel::Add {
+                    path: "nested.parquet".into(),
+                    data_change: true,
+                    ..Default::default()
+                },
+            )],
+        )
+        .await?;
+        let session = fixture.session(&Default::default())?;
+        let batches = session
+            .sql("SELECT nested FROM legacy_rebase")
+            .await?
+            .collect()
+            .await?;
+        Ok(arrow::compute::concat_batches(
+            &batches[0].schema(),
+            &batches,
+        )?)
+    }
+
+    fn nested_date_value(array: &ArrayRef) -> i32 {
+        match array.data_type() {
+            DataType::Date32 => array
+                .as_primitive::<arrow::datatypes::Date32Type>()
+                .value(0),
+            DataType::Struct(_) => nested_date_value(
+                array
+                    .as_any()
+                    .downcast_ref::<StructArray>()
+                    .unwrap()
+                    .column(0),
+            ),
+            DataType::List(_) => nested_date_value(
+                array
+                    .as_any()
+                    .downcast_ref::<arrow_array::ListArray>()
+                    .unwrap()
+                    .values(),
+            ),
+            DataType::LargeList(_) => nested_date_value(
+                array
+                    .as_any()
+                    .downcast_ref::<arrow_array::LargeListArray>()
+                    .unwrap()
+                    .values(),
+            ),
+            DataType::FixedSizeList(_, _) => nested_date_value(
+                array
+                    .as_any()
+                    .downcast_ref::<arrow_array::FixedSizeListArray>()
+                    .unwrap()
+                    .values(),
+            ),
+            DataType::Map(_, _) => nested_date_value(
+                array
+                    .as_any()
+                    .downcast_ref::<arrow_array::MapArray>()
+                    .unwrap()
+                    .entries()
+                    .column(1),
+            ),
+            other => panic!("unexpected nested type {other:?}"),
+        }
+    }
+
     #[tokio::test]
     async fn test_physical_type_routes_datetime_marker_away_from_int96_and_ntz() -> TestResult {
         let corrected_micros = micros(REBASE_TEST_CORRECTED_DAYS);
@@ -1774,6 +2110,224 @@ mod tests {
         })
         .await?;
         assert_eq!(photon, batch);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_legacy_int96_marker_rebases_only_int96() -> TestResult {
+        let corrected_micros = micros(REBASE_TEST_CORRECTED_DAYS);
+        let batch = physical_temporal_batch(PhysicalTemporalFile {
+            version: "4.2.0",
+            timezone: "Etc/UTC",
+            legacy_datetime: false,
+            legacy_int96: true,
+            created_by: None,
+            date_days: REBASE_TEST_CORRECTED_DAYS,
+            int96_micros: micros(REBASE_TEST_RAW_DAYS),
+            adjusted_micros: Some(corrected_micros),
+            ntz_micros: corrected_micros,
+        })
+        .await?;
+        assert_eq!(date_values(&batch), REBASE_TEST_CORRECTED_DAYS.map(Some));
+        assert_eq!(
+            timestamp_values(&batch, "int96_ts"),
+            corrected_micros.map(Some)
+        );
+        assert_eq!(
+            timestamp_values(&batch, "adjusted_ts"),
+            corrected_micros.map(Some)
+        );
+        assert_eq!(timestamp_values(&batch, "ntz"), corrected_micros.map(Some));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_spark_3_0_routes_int96_to_legacy_but_datetime_to_corrected() -> TestResult {
+        let corrected_micros = micros(REBASE_TEST_CORRECTED_DAYS);
+        let batch = physical_temporal_batch(PhysicalTemporalFile {
+            version: "3.0.3",
+            timezone: "Etc/UTC",
+            legacy_datetime: false,
+            legacy_int96: false,
+            created_by: None,
+            date_days: REBASE_TEST_CORRECTED_DAYS,
+            int96_micros: micros(REBASE_TEST_RAW_DAYS),
+            adjusted_micros: Some(corrected_micros),
+            ntz_micros: corrected_micros,
+        })
+        .await?;
+        assert_eq!(date_values(&batch), REBASE_TEST_CORRECTED_DAYS.map(Some));
+        assert_eq!(
+            timestamp_values(&batch, "int96_ts"),
+            corrected_micros.map(Some)
+        );
+        assert_eq!(
+            timestamp_values(&batch, "adjusted_ts"),
+            corrected_micros.map(Some)
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_year_one_int96_stays_at_microsecond_precision() -> TestResult {
+        let corrected_micros = micros(REBASE_TEST_CORRECTED_DAYS);
+        let batch = physical_temporal_batch(PhysicalTemporalFile {
+            version: "4.2.0",
+            timezone: "Etc/UTC",
+            legacy_datetime: false,
+            legacy_int96: false,
+            created_by: None,
+            date_days: REBASE_TEST_CORRECTED_DAYS,
+            int96_micros: corrected_micros,
+            adjusted_micros: None,
+            ntz_micros: corrected_micros,
+        })
+        .await?;
+        assert_eq!(
+            batch.schema().field_with_name("int96_ts")?.data_type(),
+            &DataType::Timestamp(TimeUnit::Microsecond, Some("UTC".into()))
+        );
+        assert_eq!(
+            timestamp_values(&batch, "int96_ts")[0],
+            Some(-62_135_596_800_000_000)
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_datetime_marker_rebases_adjusted_int64_micros() -> TestResult {
+        let corrected_micros = micros(REBASE_TEST_CORRECTED_DAYS);
+        let batch = physical_temporal_batch(PhysicalTemporalFile {
+            version: "4.2.0",
+            timezone: "Etc/UTC",
+            legacy_datetime: true,
+            legacy_int96: false,
+            created_by: None,
+            date_days: REBASE_TEST_RAW_DAYS,
+            int96_micros: corrected_micros,
+            adjusted_micros: Some(micros(REBASE_TEST_RAW_DAYS)),
+            ntz_micros: corrected_micros,
+        })
+        .await?;
+        assert_eq!(
+            timestamp_values(&batch, "adjusted_ts"),
+            corrected_micros.map(Some)
+        );
+        assert_eq!(
+            timestamp_values(&batch, "int96_ts"),
+            corrected_micros.map(Some)
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_provider_rebases_nested_struct_list_map_large_and_fixed_lists() -> TestResult {
+        use crate::kernel::{ArrayType, MapType, StructType};
+        use arrow_array::builder::{
+            Date32Builder, FixedSizeListBuilder, LargeListBuilder, ListBuilder, MapBuilder,
+            StringBuilder,
+        };
+
+        let date_type = crate::kernel::DataType::Primitive(crate::kernel::PrimitiveType::Date);
+        let date_field = crate::kernel::StructField::new("d", date_type.clone(), false);
+        let struct_type =
+            crate::kernel::DataType::Struct(Box::new(StructType::try_new([date_field])?));
+        let struct_array: ArrayRef = Arc::new(StructArray::from(vec![(
+            Arc::new(Field::new("d", DataType::Date32, false)),
+            Arc::new(Date32Array::from(vec![-719_164])) as ArrayRef,
+        )]));
+
+        let array_type =
+            crate::kernel::DataType::Array(Box::new(ArrayType::new(date_type.clone(), false)));
+        let mut list = ListBuilder::new(Date32Builder::new());
+        list.values().append_value(-719_164);
+        list.append(true);
+        let list: ArrayRef = Arc::new(list.finish());
+        let mut large = LargeListBuilder::new(Date32Builder::new());
+        large.values().append_value(-719_164);
+        large.append(true);
+        let large: ArrayRef = Arc::new(large.finish());
+        let mut fixed = FixedSizeListBuilder::new(Date32Builder::new(), 1);
+        fixed.values().append_value(-719_164);
+        fixed.append(true);
+        let fixed: ArrayRef = Arc::new(fixed.finish());
+
+        let map_type = crate::kernel::DataType::Map(Box::new(MapType::new(
+            crate::kernel::DataType::Primitive(crate::kernel::PrimitiveType::String),
+            date_type,
+            false,
+        )));
+        let mut map = MapBuilder::new(None, StringBuilder::new(), Date32Builder::new());
+        map.keys().append_value("d");
+        map.values().append_value(-719_164);
+        map.append(true)?;
+        let map: ArrayRef = Arc::new(map.finish());
+
+        for (array, kernel_type) in [
+            (struct_array, struct_type),
+            (list, array_type.clone()),
+            (map, map_type),
+            (large, array_type.clone()),
+            (fixed, array_type),
+        ] {
+            let batch = nested_temporal_batch(array, kernel_type).await?;
+            assert_eq!(nested_date_value(batch.column(0)), -719_162);
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_provider_rebases_date_widened_to_timestamp_ntz() -> TestResult {
+        let store_url = Url::parse("memory:///")?;
+        let log_store =
+            crate::logstore::logstore_for(&store_url, crate::logstore::StorageConfig::default())?;
+        let table = crate::operations::create::CreateBuilder::new()
+            .with_log_store(log_store.clone())
+            .with_columns([crate::kernel::StructField::new(
+                "widened",
+                crate::kernel::DataType::Primitive(crate::kernel::PrimitiveType::TimestampNtz),
+                false,
+            )])
+            .await?;
+        let schema = Arc::new(Schema::new(vec![Field::new(
+            "widened",
+            DataType::Date32,
+            false,
+        )]));
+        let batch = RecordBatch::try_new(
+            Arc::clone(&schema),
+            vec![Arc::new(Date32Array::from(vec![-719_164]))],
+        )?;
+        let buffer = write_arrow_test_parquet(
+            &batch,
+            vec![
+                KeyValue::new("org.apache.spark.version".into(), Some("4.2.0".into())),
+                KeyValue::new("org.apache.spark.legacyDateTime".into(), Some("".into())),
+            ],
+        )?;
+        let fixture = upload_commit_provider_fixture(
+            &table,
+            log_store,
+            [(
+                buffer,
+                crate::kernel::Add {
+                    path: "widened.parquet".into(),
+                    data_change: true,
+                    ..Default::default()
+                },
+            )],
+        )
+        .await?;
+        let session = fixture.session(&Default::default())?;
+        let batches = session
+            .sql("SELECT widened FROM legacy_rebase")
+            .await?
+            .collect()
+            .await?;
+        assert_eq!(
+            timestamp_values(&batches[0], "widened"),
+            vec![Some(-62_135_596_800_000_000)]
+        );
         Ok(())
     }
 
@@ -2095,6 +2649,2154 @@ mod tests {
             Ok(datafusion::common::tree_node::TreeNodeRecursion::Continue)
         });
         installed
+    }
+
+    /// A table with one Spark LEGACY data file that has a deletion vector deleting `deleted_row`.
+    /// `stats` is the JSON of the file's Delta-log statistics. With `pruning_friendly` the file has
+    /// page-level statistics, bloom filters and one row group per row.
+    async fn legacy_deletion_vector_table(
+        days: Vec<i32>,
+        deleted_row: u64,
+        stats: &str,
+        pruning_friendly: bool,
+    ) -> TestResult<(tempfile::TempDir, crate::DeltaTable)> {
+        use delta_kernel::actions::deletion_vector_writer::{
+            KernelDeletionVector, StreamingDeletionVectorWriter,
+        };
+        use serde_json::json;
+
+        let dir = tempfile::tempdir()?;
+        std::fs::create_dir(dir.path().join("_delta_log"))?;
+        let schema = Arc::new(Schema::new(vec![Field::new("d", DataType::Date32, false)]));
+        let data_path = dir.path().join("legacy.parquet");
+        let batch =
+            RecordBatch::try_new(Arc::clone(&schema), vec![Arc::new(Date32Array::from(days))])?;
+        let mut properties = WriterProperties::builder().set_key_value_metadata(Some(vec![
+            KeyValue::new("org.apache.spark.version".into(), Some("4.2.0".into())),
+            KeyValue::new("org.apache.spark.legacyDateTime".into(), Some("".into())),
+        ]));
+        if pruning_friendly {
+            properties = properties
+                .set_statistics_enabled(EnabledStatistics::Page)
+                .set_bloom_filter_enabled(true)
+                .set_max_row_group_row_count(Some(1));
+        }
+        let mut buffer = Vec::new();
+        let mut writer = ArrowWriter::try_new(&mut buffer, schema, Some(properties.build()))?;
+        writer.write(&batch)?;
+        writer.close()?;
+        std::fs::write(&data_path, buffer)?;
+
+        let dv_path = dir.path().join("dv.bin");
+        let mut dv_file = std::fs::File::create(&dv_path)?;
+        let mut dv_writer = StreamingDeletionVectorWriter::new(&mut dv_file);
+        let mut dv = KernelDeletionVector::new();
+        dv.add_deleted_row_indexes([deleted_row]);
+        let written = dv_writer.write_deletion_vector(dv)?;
+        dv_writer.finalize()?;
+
+        let delta_schema = json!({"type":"struct","fields":[{
+            "name":"d","type":"date","nullable":false,"metadata":{}
+        }]});
+        let actions = [
+            json!({"protocol":{"minReaderVersion":3,"minWriterVersion":7,
+                "readerFeatures":["deletionVectors"],
+                "writerFeatures":["deletionVectors"]}}),
+            json!({"metaData":{
+                "id":"51790000-0000-0000-0000-000000000002",
+                "format":{"provider":"parquet","options":{}},
+                "schemaString":delta_schema.to_string(),"partitionColumns":[],
+                "configuration":{"delta.enableDeletionVectors":"true"}
+            }}),
+            json!({"add":{
+                "path":"legacy.parquet","partitionValues":{},
+                "size":std::fs::metadata(&data_path)?.len(),
+                "modificationTime":0,"dataChange":true,
+                "stats":stats,
+                "deletionVector":{
+                    "storageType":"p",
+                    "pathOrInlineDv":Url::from_file_path(&dv_path).unwrap().as_str(),
+                    "offset":written.offset,"sizeInBytes":written.size_in_bytes,
+                    "cardinality":1
+                }
+            }}),
+        ];
+        std::fs::write(
+            dir.path().join("_delta_log/00000000000000000000.json"),
+            actions
+                .iter()
+                .map(serde_json::Value::to_string)
+                .collect::<Vec<_>>()
+                .join("\n"),
+        )?;
+        let table =
+            crate::DeltaTable::try_from_url(Url::from_directory_path(dir.path()).unwrap()).await?;
+        Ok((dir, table))
+    }
+
+    #[tokio::test]
+    async fn test_spark_legacy_rebase_with_deletion_vector() -> TestResult {
+        let (_dir, table) =
+            legacy_deletion_vector_table(vec![-719_164, 0], 1, r#"{"numRecords":2}"#, false)
+                .await?;
+        let session = SessionContext::new();
+        session.register_table("legacy_dv", table.table_provider().await?)?;
+        let batches = session
+            .sql("SELECT CAST(d AS STRING) AS d FROM legacy_dv")
+            .await?
+            .collect()
+            .await?;
+        assert_batches_sorted_eq!(
+            &[
+                "+------------+",
+                "| d          |",
+                "+------------+",
+                "| 0001-01-01 |",
+                "+------------+"
+            ],
+            &batches
+        );
+        Ok(())
+    }
+
+    /// A deletion vector scan with exact, constant Delta-log statistics for a LEGACY date column.
+    /// DataFusion would substitute the logical constant for `d`, and the scan stream, which converts
+    /// the decoded values of deletion vector scans, would convert it a second time. The planner
+    /// gives such a scan no statistics for the column. Every Parquet pruning feature is on.
+    #[tokio::test]
+    async fn test_spark_legacy_deletion_vector_scan_with_constant_stats() -> TestResult {
+        let stats = dates_stats(2, ("1000-03-01", "1000-03-01"), None, true);
+        let stats = stats.replace(r#","ts":0"#, "");
+        let (_dir, table) =
+            legacy_deletion_vector_table(vec![RAW_DAY, RAW_DAY], 1, &stats, true).await?;
+        let overrides = std::collections::HashMap::from(
+            [
+                "datafusion.execution.parquet.pruning",
+                "datafusion.execution.parquet.enable_page_index",
+                "datafusion.execution.parquet.pushdown_filters",
+                "datafusion.execution.parquet.reorder_filters",
+                "datafusion.execution.parquet.bloom_filter_on_read",
+            ]
+            .map(|key| (key.to_string(), "true".to_string())),
+        );
+        let session =
+            crate::delta_datafusion::session::DeltaSessionContext::new_with_session_overrides(
+                &overrides,
+            )?
+            .into_inner();
+        session.register_table("legacy_dv", table.table_provider().await?)?;
+        assert_eq!(
+            sql_rows(
+                &session,
+                "SELECT CAST(d AS STRING) FROM legacy_dv WHERE d = DATE '1000-03-01'"
+            )
+            .await?,
+            vec![vec!["1000-03-01".to_string()]]
+        );
+        assert!(
+            sql_rows(
+                &session,
+                "SELECT d FROM legacy_dv WHERE d = DATE '1000-03-06'"
+            )
+            .await?
+            .is_empty()
+        );
+        Ok(())
+    }
+
+    /// Fault injection: a LEGACY file must fail loudly whenever the hand-over from the reader to
+    /// whoever converts it breaks, instead of returning the raw hybrid-calendar values.
+    #[tokio::test]
+    async fn test_spark_legacy_file_is_never_returned_unconverted() -> TestResult {
+        use crate::datafile::rebase::{AdapterFault, inject_adapter_fault};
+
+        let fixture = legacy_dates_fixture(vec![DatesFile {
+            path: "legacy.parquet",
+            days: vec![RAW_DAY],
+            micros: vec![i64::from(RAW_DAY) * MICROS_PER_DAY + time_of_day(0)],
+            legacy: true,
+            stats: None,
+        }])
+        .await?;
+        let session = fixture.session(&Default::default())?;
+        // Without a filter the raw values would be read; with one, the raw statistics prune the
+        // file and the query would silently return no rows although the file has a match.
+        for (sql, rows) in [
+            ("SELECT d, ts FROM legacy_rebase", 1),
+            ("SELECT d FROM legacy_rebase WHERE d = DATE '1000-03-01'", 1),
+        ] {
+            let plan = session.sql(sql).await?.create_physical_plan().await?;
+            let converted = collect(Arc::clone(&plan), session.task_ctx()).await?;
+            assert_eq!(
+                converted.iter().map(RecordBatch::num_rows).sum::<usize>(),
+                rows,
+                "{sql}"
+            );
+
+            for (fault, message) in [
+                (AdapterFault::DropKey, "lost the internal rebase file key"),
+                (AdapterFault::UnknownKey, "has no classified file"),
+                (AdapterFault::Bypass, "without calendar rebasing"),
+            ] {
+                let faulty = inject_adapter_fault(Arc::clone(&plan), fault)?;
+                let err = collect(faulty, session.task_ctx())
+                    .await
+                    .expect_err(&format!("{fault:?} must not return raw values: {sql}"))
+                    .to_string();
+                assert!(err.contains(message), "{fault:?}: {sql}: {err}");
+            }
+        }
+        Ok(())
+    }
+
+    /// Fault injection for deletion vector scans: the scan stream converts nothing.
+    #[tokio::test]
+    async fn test_spark_legacy_deletion_vector_scan_fails_when_conversion_is_skipped() -> TestResult
+    {
+        let (_dir, table) =
+            legacy_deletion_vector_table(vec![RAW_DAY, RAW_DAY], 1, r#"{"numRecords":2}"#, false)
+                .await?;
+        let session = SessionContext::new();
+        session.register_table("legacy_dv", table.table_provider().await?)?;
+        let plan = session
+            .sql("SELECT CAST(d AS STRING) FROM legacy_dv")
+            .await?
+            .create_physical_plan()
+            .await?;
+        let control = collect(Arc::clone(&plan), session.task_ctx()).await?;
+        assert_eq!(control.iter().map(RecordBatch::num_rows).sum::<usize>(), 1);
+
+        let faulty = plan
+            .transform_up(|node| {
+                Ok(match node.downcast_ref::<exec::DeltaScanExec>() {
+                    Some(scan) => datafusion::common::tree_node::Transformed::yes(Arc::new(
+                        scan.clone().with_skipped_decoded_rebase(),
+                    )
+                        as Arc<dyn ExecutionPlan>),
+                    None => datafusion::common::tree_node::Transformed::no(node),
+                })
+            })?
+            .data;
+        let err = collect(faulty, session.task_ctx())
+            .await
+            .expect_err("a skipped conversion must not return raw values")
+            .to_string();
+        assert!(err.contains("without calendar rebasing"), "{err}");
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_spark_legacy_datetime_rebase_through_table_provider() -> TestResult {
+        let fixture = spark_legacy_rebase_fixture().await?;
+        let session = fixture.session(&Default::default())?;
+        let batches = session
+            .sql("SELECT * FROM legacy_rebase ORDER BY kind, d NULLS LAST")
+            .await?
+            .collect()
+            .await?;
+        let batch = arrow::compute::concat_batches(&batches[0].schema(), &batches)?;
+
+        let expected_days = [
+            Some(-719_162),
+            Some(-354_226),
+            Some(-171_664),
+            Some(-141_438),
+            Some(-141_427),
+            Some(0),
+            Some(20_790),
+            None,
+        ];
+        let expected_days = expected_days
+            .into_iter()
+            .chain(expected_days)
+            .collect::<Vec<_>>();
+        assert_eq!(
+            batch
+                .column_by_name("d")
+                .unwrap()
+                .as_primitive::<arrow::datatypes::Date32Type>()
+                .iter()
+                .collect::<Vec<_>>(),
+            expected_days
+        );
+
+        let expected_micros = [
+            Some(-62_135_596_800_000_000),
+            Some(-30_605_122_676_876_544),
+            Some(-14_831_769_600_000_000),
+            Some(-12_220_156_800_000_001),
+            Some(-12_219_292_800_000_000),
+            Some(0),
+            Some(1_796_256_000_000_000),
+            None,
+        ];
+        let expected_micros = expected_micros
+            .into_iter()
+            .chain(expected_micros)
+            .collect::<Vec<_>>();
+        assert_eq!(
+            batch
+                .column_by_name("ts")
+                .unwrap()
+                .as_primitive::<arrow::datatypes::TimestampMicrosecondType>()
+                .iter()
+                .collect::<Vec<_>>(),
+            expected_micros
+        );
+
+        let expected_millis_as_micros = expected_micros
+            .iter()
+            .map(|value| value.map(|value| value.div_euclid(1_000) * 1_000))
+            .collect::<Vec<_>>();
+        assert_eq!(
+            batch
+                .column_by_name("ts_millis")
+                .unwrap()
+                .as_primitive::<arrow::datatypes::TimestampMicrosecondType>()
+                .iter()
+                .collect::<Vec<_>>(),
+            expected_millis_as_micros
+        );
+
+        let raw_ntz = [
+            Some(-62_135_769_600_000_000),
+            Some(-30_604_690_676_876_544),
+            Some(-14_830_992_000_000_000),
+            Some(-12_219_292_800_000_001),
+            Some(-12_219_292_800_000_000),
+            Some(0),
+            Some(1_796_256_000_000_000),
+            None,
+        ];
+        let expected_ntz = raw_ntz.into_iter().chain(raw_ntz).collect::<Vec<_>>();
+        assert_eq!(
+            batch
+                .column_by_name("ntz")
+                .unwrap()
+                .as_primitive::<arrow::datatypes::TimestampMicrosecondType>()
+                .iter()
+                .collect::<Vec<_>>(),
+            expected_ntz
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_spark_legacy_date_with_name_column_mapping() -> TestResult {
+        let store_url = Url::parse("memory:///")?;
+        let log_store =
+            crate::logstore::logstore_for(&store_url, crate::logstore::StorageConfig::default())?;
+        let table = crate::operations::create::CreateBuilder::new()
+            .with_log_store(log_store.clone())
+            .with_columns([crate::kernel::StructField::new(
+                "d",
+                crate::kernel::DataType::Primitive(crate::kernel::PrimitiveType::Date),
+                false,
+            )])
+            .with_configuration([("delta.columnMapping.mode", Some("name"))])
+            .await?;
+        let physical_name = table
+            .snapshot()?
+            .schema()
+            .field("d")
+            .expect("logical date field")
+            .physical_name(ColumnMappingMode::Name)
+            .to_string();
+        assert_ne!(physical_name, "d");
+
+        let schema = Arc::new(Schema::new(vec![Field::new(
+            &physical_name,
+            DataType::Date32,
+            false,
+        )]));
+        let batch =
+            RecordBatch::try_new(schema, vec![Arc::new(Date32Array::from(vec![-719_164]))])?;
+        let buffer = write_arrow_test_parquet(
+            &batch,
+            vec![
+                KeyValue::new("org.apache.spark.version".into(), Some("4.2.0".into())),
+                KeyValue::new("org.apache.spark.legacyDateTime".into(), Some("".into())),
+                KeyValue::new("org.apache.spark.timeZone".into(), Some("UTC".into())),
+            ],
+        )?;
+        let fixture = upload_commit_provider_fixture(
+            &table,
+            log_store,
+            [(
+                buffer,
+                crate::kernel::Add {
+                    path: "column-mapped.parquet".into(),
+                    data_change: true,
+                    ..Default::default()
+                },
+            )],
+        )
+        .await?;
+        let session = fixture.session(&Default::default())?;
+        let batches = session
+            .sql(
+                "SELECT CAST(d AS STRING) AS d FROM legacy_rebase \
+                 WHERE d = DATE '0001-01-01'",
+            )
+            .await?
+            .collect()
+            .await?;
+        assert_batches_sorted_eq!(
+            [
+                "+------------+",
+                "| d          |",
+                "+------------+",
+                "| 0001-01-01 |",
+                "+------------+",
+            ],
+            &batches
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_spark_legacy_date_across_schema_evolution() -> TestResult {
+        let store_url = Url::parse("memory:///")?;
+        let log_store =
+            crate::logstore::logstore_for(&store_url, crate::logstore::StorageConfig::default())?;
+        let table = crate::operations::create::CreateBuilder::new()
+            .with_log_store(log_store.clone())
+            .with_columns([crate::kernel::StructField::new(
+                "id",
+                crate::kernel::DataType::Primitive(crate::kernel::PrimitiveType::Long),
+                false,
+            )])
+            .await?;
+        let old_schema = Arc::new(Schema::new(vec![Field::new("id", DataType::Int64, false)]));
+        let old_batch =
+            RecordBatch::try_new(old_schema, vec![Arc::new(Int64Array::from(vec![1_i64]))])?;
+        let old_buffer = write_arrow_test_parquet(
+            &old_batch,
+            vec![
+                KeyValue::new("org.apache.spark.version".into(), Some("4.2.0".into())),
+                KeyValue::new("org.apache.spark.legacyDateTime".into(), Some("".into())),
+                KeyValue::new("org.apache.spark.timeZone".into(), Some("UTC".into())),
+            ],
+        )?;
+        upload_commit_provider_fixture(
+            &table,
+            log_store.clone(),
+            [(
+                old_buffer,
+                crate::kernel::Add {
+                    path: "before-evolution.parquet".into(),
+                    data_change: true,
+                    ..Default::default()
+                },
+            )],
+        )
+        .await?;
+
+        let evolved = crate::operations::add_column::AddColumnBuilder::new(log_store.clone(), None)
+            .with_fields([crate::kernel::StructField::new(
+                "d",
+                crate::kernel::DataType::Primitive(crate::kernel::PrimitiveType::Date),
+                true,
+            )])
+            .await?;
+        let new_schema = Arc::new(Schema::new(vec![
+            Field::new("id", DataType::Int64, false),
+            Field::new("d", DataType::Date32, true),
+        ]));
+        let new_batch = RecordBatch::try_new(
+            new_schema,
+            vec![
+                Arc::new(Int64Array::from(vec![2_i64])),
+                Arc::new(Date32Array::from(vec![Some(-719_164)])),
+            ],
+        )?;
+        let new_buffer = write_arrow_test_parquet(
+            &new_batch,
+            vec![
+                KeyValue::new("org.apache.spark.version".into(), Some("4.2.0".into())),
+                KeyValue::new("org.apache.spark.legacyDateTime".into(), Some("".into())),
+                KeyValue::new("org.apache.spark.timeZone".into(), Some("UTC".into())),
+            ],
+        )?;
+        let fixture = upload_commit_provider_fixture(
+            &evolved,
+            log_store,
+            [(
+                new_buffer,
+                crate::kernel::Add {
+                    path: "after-evolution.parquet".into(),
+                    data_change: true,
+                    ..Default::default()
+                },
+            )],
+        )
+        .await?;
+        let session = fixture.session(&Default::default())?;
+
+        let all = session
+            .sql("SELECT id, CAST(d AS STRING) AS d FROM legacy_rebase ORDER BY id")
+            .await?
+            .collect()
+            .await?;
+        assert_batches_sorted_eq!(
+            [
+                "+----+------------+",
+                "| id | d          |",
+                "+----+------------+",
+                "| 1  |            |",
+                "| 2  | 0001-01-01 |",
+                "+----+------------+",
+            ],
+            &all
+        );
+
+        let missing = session
+            .sql("SELECT id FROM legacy_rebase WHERE d IS NULL")
+            .await?
+            .collect()
+            .await?;
+        assert_batches_sorted_eq!(["+----+", "| id |", "+----+", "| 1  |", "+----+"], &missing);
+        let present = session
+            .sql("SELECT id FROM legacy_rebase WHERE d = DATE '0001-01-01'")
+            .await?
+            .collect()
+            .await?;
+        assert_batches_sorted_eq!(["+----+", "| id |", "+----+", "| 2  |", "+----+"], &present);
+        Ok(())
+    }
+
+    /// A Spark LEGACY file whose `d` and `ts` columns hold `rows` copies of one raw value, with
+    /// Delta-log statistics that have `min == max` (the logical, proleptic value). DataFusion
+    /// substitutes such a column with a constant taken from those statistics whenever a filter
+    /// makes the scan carry per-file column statistics. The constant is already logical, so it
+    /// must not be rebased again.
+    ///
+    /// The raw date `-354_221` is Julian 1000-03-06 and reads as 1000-03-01 once rebased. The
+    /// raw timestamp is the same instant of day, 01:02:03.123, on that Julian date.
+    async fn constant_legacy_fixture(
+        rows: usize,
+        date_partition: bool,
+    ) -> TestResult<SparkLegacyRebaseFixture> {
+        const MICROS_PER_DAY: i64 = 86_400_000_000;
+        let raw_micros = -354_221 * MICROS_PER_DAY + 3_723_123_000;
+        let mut columns = vec![
+            crate::kernel::StructField::new(
+                "d",
+                crate::kernel::DataType::Primitive(crate::kernel::PrimitiveType::Date),
+                true,
+            ),
+            crate::kernel::StructField::new(
+                "ts",
+                crate::kernel::DataType::Primitive(crate::kernel::PrimitiveType::Timestamp),
+                true,
+            ),
+        ];
+        let mut partition_columns = Vec::new();
+        if date_partition {
+            columns.push(crate::kernel::StructField::new(
+                "p",
+                crate::kernel::DataType::Primitive(crate::kernel::PrimitiveType::Date),
+                true,
+            ));
+            partition_columns.push("p");
+        }
+        let (table, log_store) = create_provider_fixture_table(columns, &partition_columns).await?;
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("d", DataType::Date32, true),
+            Field::new(
+                "ts",
+                DataType::Timestamp(TimeUnit::Microsecond, Some("UTC".into())),
+                true,
+            ),
+        ]));
+        let batch = RecordBatch::try_new(
+            Arc::clone(&schema),
+            vec![
+                Arc::new(Date32Array::from(vec![-354_221; rows])),
+                Arc::new(
+                    TimestampMicrosecondArray::from(vec![raw_micros; rows]).with_timezone("UTC"),
+                ),
+            ],
+        )?;
+        let metadata = vec![
+            KeyValue::new("org.apache.spark.version".into(), Some("4.2.0".into())),
+            KeyValue::new(
+                "org.apache.spark.legacyDateTime".into(),
+                Some(String::new()),
+            ),
+            KeyValue::new("org.apache.spark.timeZone".into(), Some("UTC".into())),
+        ];
+        let stat = r#"{"d":"1000-03-01","ts":"1000-03-01T01:02:03.123Z"}"#;
+        upload_commit_provider_fixture(
+            &table,
+            log_store,
+            [(
+                write_arrow_test_parquet(&batch, metadata)?,
+                crate::kernel::Add {
+                    path: "constant-legacy.parquet".into(),
+                    data_change: true,
+                    partition_values: if date_partition {
+                        std::collections::HashMap::from([(
+                            "p".to_string(),
+                            Some("1000-03-01".to_string()),
+                        )])
+                    } else {
+                        Default::default()
+                    },
+                    stats: Some(format!(
+                        r#"{{"numRecords":{rows},"minValues":{stat},"maxValues":{stat},"nullCount":{{"d":0,"ts":0}}}}"#
+                    )),
+                    ..Default::default()
+                },
+            )],
+        )
+        .await
+    }
+
+    async fn sql_rows(session: &SessionContext, sql: &str) -> TestResult<Vec<Vec<String>>> {
+        let mut rows = Vec::new();
+        for batch in session.sql(sql).await?.collect().await? {
+            for row in 0..batch.num_rows() {
+                rows.push(
+                    batch
+                        .columns()
+                        .iter()
+                        .map(|column| arrow::util::display::array_value_to_string(column, row))
+                        .collect::<Result<Vec<_>, _>>()?,
+                );
+            }
+        }
+        Ok(rows)
+    }
+
+    const CONSTANT_LEGACY_TS: &str = "1000-03-01T01:02:03.123Z";
+    // The corrected instant, and the raw (unrebased) one five days later.
+    const CONSTANT_LEGACY_TS_MICROS: i64 = -354_226 * 86_400_000_000 + 3_723_123_000;
+    const CONSTANT_LEGACY_RAW_TS_MICROS: i64 = -354_221 * 86_400_000_000 + 3_723_123_000;
+
+    async fn assert_constant_legacy_values_are_rebased_once(rows: usize) -> TestResult {
+        let fixture = constant_legacy_fixture(rows, false).await?;
+        let session = fixture.session(&Default::default())?;
+        let expected = vec![vec!["1000-03-01".to_string(), CONSTANT_LEGACY_TS.to_string()]; rows];
+        let ts_eq = format!("ts = to_timestamp_micros({CONSTANT_LEGACY_TS_MICROS})");
+        let raw_ts_eq = format!("ts = to_timestamp_micros({CONSTANT_LEGACY_RAW_TS_MICROS})");
+        for filter in [
+            "d = DATE '1000-03-01'",
+            "d < DATE '2000-01-01'",
+            "d IS NOT NULL",
+            ts_eq.as_str(),
+            "ts < to_timestamp_micros(0)",
+            "ts IS NOT NULL",
+            "d = DATE '1000-03-01' AND ts IS NOT NULL",
+        ] {
+            assert_eq!(
+                sql_rows(
+                    &session,
+                    &format!("SELECT d, ts FROM legacy_rebase WHERE {filter}")
+                )
+                .await?,
+                expected,
+                "filter: {filter}"
+            );
+        }
+        // The raw Julian value is not a logical value of this table.
+        for filter in ["d = DATE '1000-03-06'", raw_ts_eq.as_str()] {
+            assert!(
+                sql_rows(
+                    &session,
+                    &format!("SELECT d, ts FROM legacy_rebase WHERE {filter}")
+                )
+                .await?
+                .is_empty(),
+                "filter: {filter}"
+            );
+        }
+        // Without a filter the scan has no per-file column statistics at all.
+        assert_eq!(
+            sql_rows(&session, "SELECT d, ts FROM legacy_rebase").await?,
+            expected
+        );
+        Ok(())
+    }
+
+    /// Unmarked (CORRECTED) files must keep DataFusion's constant folding: a column whose Delta-log
+    /// statistics have `min == max` is not read from the file at all.
+    #[tokio::test]
+    async fn test_unmarked_file_keeps_stats_constant_folding() -> TestResult {
+        let (table, log_store) = create_provider_fixture_table(
+            vec![crate::kernel::StructField::new(
+                "d",
+                crate::kernel::DataType::Primitive(crate::kernel::PrimitiveType::Date),
+                true,
+            )],
+            &[],
+        )
+        .await?;
+        let rows = 20_000;
+        let batch = RecordBatch::try_new(
+            Arc::new(Schema::new(vec![Field::new("d", DataType::Date32, true)])),
+            vec![Arc::new(Date32Array::from(vec![18_262; rows]))],
+        )?;
+        let fixture = upload_commit_provider_fixture(
+            &table,
+            log_store,
+            [(
+                write_arrow_test_parquet(&batch, vec![])?,
+                crate::kernel::Add {
+                    path: "corrected.parquet".into(),
+                    data_change: true,
+                    stats: Some(format!(
+                        r#"{{"numRecords":{rows},"minValues":{{"d":"2020-01-01"}},"maxValues":{{"d":"2020-01-01"}},"nullCount":{{"d":0}}}}"#
+                    )),
+                    ..Default::default()
+                },
+            )],
+        )
+        .await?;
+        let session = fixture.session(&Default::default())?;
+        let plan = session
+            .sql("SELECT d FROM legacy_rebase WHERE d = DATE '2020-01-01'")
+            .await?
+            .create_physical_plan()
+            .await?;
+        let batches = collect(Arc::clone(&plan), session.task_ctx()).await?;
+        assert_eq!(
+            batches.iter().map(RecordBatch::num_rows).sum::<usize>(),
+            rows
+        );
+
+        let mut bytes_scanned = None;
+        plan.apply(|node| {
+            if node.downcast_ref::<DataSourceExec>().is_some() {
+                bytes_scanned = node
+                    .metrics()
+                    .and_then(|metrics| metrics.sum_by_name("bytes_scanned"))
+                    .map(|metric| metric.as_usize());
+            }
+            Ok(datafusion::common::tree_node::TreeNodeRecursion::Continue)
+        })?;
+        assert_eq!(
+            bytes_scanned,
+            Some(0),
+            "the constant column must be folded, not read from the file"
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_spark_legacy_single_row_file_is_rebased_once_under_filters() -> TestResult {
+        assert_constant_legacy_values_are_rebased_once(1).await
+    }
+
+    #[tokio::test]
+    async fn test_spark_legacy_all_equal_rows_are_rebased_once_under_filters() -> TestResult {
+        assert_constant_legacy_values_are_rebased_once(5).await
+    }
+
+    #[tokio::test]
+    async fn test_spark_legacy_date_partition_value_is_not_rebased() -> TestResult {
+        let fixture = constant_legacy_fixture(2, true).await?;
+        let session = fixture.session(&Default::default())?;
+        let expected = vec![
+            vec![
+                "1000-03-01".to_string(),
+                "1000-03-01".to_string(),
+                CONSTANT_LEGACY_TS.to_string()
+            ];
+            2
+        ];
+        for filter in [
+            "true",
+            "p = DATE '1000-03-01'",
+            "p < DATE '2000-01-01'",
+            "p IS NOT NULL",
+            "p = DATE '1000-03-01' AND d = DATE '1000-03-01'",
+            "d = DATE '1000-03-01'",
+        ] {
+            assert_eq!(
+                sql_rows(
+                    &session,
+                    &format!("SELECT p, d, ts FROM legacy_rebase WHERE {filter}")
+                )
+                .await?,
+                expected,
+                "filter: {filter}"
+            );
+        }
+        assert!(
+            sql_rows(
+                &session,
+                "SELECT p, d, ts FROM legacy_rebase WHERE p = DATE '1000-03-06'"
+            )
+            .await?
+            .is_empty()
+        );
+        Ok(())
+    }
+
+    /// A data file of the two-column table `d: DATE, ts: TIMESTAMP` that
+    /// [`legacy_dates_fixture`] builds. A LEGACY file is marked as Spark wrote it in LEGACY mode
+    /// and holds raw hybrid-calendar values; an unmarked one holds corrected values.
+    struct DatesFile {
+        path: &'static str,
+        days: Vec<i32>,
+        micros: Vec<i64>,
+        legacy: bool,
+        stats: Option<String>,
+    }
+
+    const MICROS_PER_DAY: i64 = 86_400_000_000;
+    /// Raw Julian 1000-03-06, which Spark LEGACY rebases to proleptic 1000-03-01.
+    const RAW_DAY: i32 = -354_221;
+    const CORRECTED_DAY: i32 = -354_226;
+    /// 01:02:03.123 UTC, plus `ms` milliseconds.
+    fn time_of_day(ms: i64) -> i64 {
+        3_723_123_000 + ms * 1_000
+    }
+
+    fn dates_stats(
+        rows: usize,
+        d: (&str, &str),
+        ts: Option<(&str, &str)>,
+        null_counts: bool,
+    ) -> String {
+        let mut min = format!(r#""d":"{}""#, d.0);
+        let mut max = format!(r#""d":"{}""#, d.1);
+        let mut nulls = r#""d":0"#.to_string();
+        if let Some((lo, hi)) = ts {
+            min.push_str(&format!(r#","ts":"{lo}""#));
+            max.push_str(&format!(r#","ts":"{hi}""#));
+            nulls.push_str(r#","ts":0"#);
+        }
+        let nulls = if null_counts {
+            format!(r#","nullCount":{{{nulls}}}"#)
+        } else {
+            String::new()
+        };
+        format!(r#"{{"numRecords":{rows},"minValues":{{{min}}},"maxValues":{{{max}}}{nulls}}}"#)
+    }
+
+    async fn legacy_dates_fixture(files: Vec<DatesFile>) -> TestResult<SparkLegacyRebaseFixture> {
+        let (table, log_store) = create_provider_fixture_table(
+            vec![
+                crate::kernel::StructField::new(
+                    "d",
+                    crate::kernel::DataType::Primitive(crate::kernel::PrimitiveType::Date),
+                    true,
+                ),
+                crate::kernel::StructField::new(
+                    "ts",
+                    crate::kernel::DataType::Primitive(crate::kernel::PrimitiveType::Timestamp),
+                    true,
+                ),
+            ],
+            &[],
+        )
+        .await?;
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("d", DataType::Date32, true),
+            Field::new(
+                "ts",
+                DataType::Timestamp(TimeUnit::Microsecond, Some("UTC".into())),
+                true,
+            ),
+        ]));
+        let mut adds = Vec::new();
+        for file in files {
+            let batch = RecordBatch::try_new(
+                Arc::clone(&schema),
+                vec![
+                    Arc::new(Date32Array::from(file.days)),
+                    Arc::new(TimestampMicrosecondArray::from(file.micros).with_timezone("UTC")),
+                ],
+            )?;
+            let metadata = if file.legacy {
+                vec![
+                    KeyValue::new("org.apache.spark.version".into(), Some("4.2.0".into())),
+                    KeyValue::new(
+                        "org.apache.spark.legacyDateTime".into(),
+                        Some(String::new()),
+                    ),
+                    KeyValue::new("org.apache.spark.timeZone".into(), Some("UTC".into())),
+                ]
+            } else {
+                Vec::new()
+            };
+            adds.push((
+                write_arrow_test_parquet(&batch, metadata)?,
+                crate::kernel::Add {
+                    path: file.path.into(),
+                    data_change: true,
+                    stats: file.stats,
+                    ..Default::default()
+                },
+            ));
+        }
+        upload_commit_provider_fixture(&table, log_store, adds).await
+    }
+
+    /// (v) One table with a LEGACY file and a CORRECTED unmarked file that both carry constant
+    /// log statistics. DataFusion substitutes the logical constant in each; only the decoded
+    /// values of the LEGACY file may be converted.
+    #[tokio::test]
+    async fn test_spark_legacy_and_corrected_files_with_constant_stats() -> TestResult {
+        let stats = dates_stats(1, ("1000-03-01", "1000-03-01"), None, true);
+        let fixture = legacy_dates_fixture(vec![
+            DatesFile {
+                path: "a-legacy.parquet",
+                days: vec![RAW_DAY],
+                micros: vec![i64::from(RAW_DAY) * MICROS_PER_DAY + time_of_day(0)],
+                legacy: true,
+                stats: Some(stats.clone()),
+            },
+            DatesFile {
+                path: "b-corrected.parquet",
+                days: vec![CORRECTED_DAY],
+                micros: vec![i64::from(CORRECTED_DAY) * MICROS_PER_DAY + time_of_day(0)],
+                legacy: false,
+                stats: Some(stats),
+            },
+        ])
+        .await?;
+        let session = fixture.session(&Default::default())?;
+        let expected = vec![vec!["1000-03-01".to_string(), CONSTANT_LEGACY_TS.to_string()]; 2];
+        for filter in [
+            "d = DATE '1000-03-01'",
+            "d < DATE '2000-01-01'",
+            "d IS NOT NULL",
+            "d >= DATE '1000-03-01' AND d <= DATE '1000-03-01'",
+            "true",
+        ] {
+            assert_eq!(
+                sql_rows(
+                    &session,
+                    &format!("SELECT d, ts FROM legacy_rebase WHERE {filter}")
+                )
+                .await?,
+                expected,
+                "filter: {filter}"
+            );
+        }
+        assert!(
+            sql_rows(
+                &session,
+                "SELECT d FROM legacy_rebase WHERE d = DATE '1000-03-06'"
+            )
+            .await?
+            .is_empty()
+        );
+        Ok(())
+    }
+
+    /// (vi) One LEGACY file whose date column is constant (so DataFusion substitutes it) and whose
+    /// timestamp column varies (so it is decoded): each is converted exactly once.
+    #[tokio::test]
+    async fn test_spark_legacy_file_with_constant_date_and_varying_timestamp() -> TestResult {
+        let raw_ts = |ms| i64::from(RAW_DAY) * MICROS_PER_DAY + time_of_day(ms);
+        let corrected_ts = |ms| i64::from(CORRECTED_DAY) * MICROS_PER_DAY + time_of_day(ms);
+        let fixture = legacy_dates_fixture(vec![DatesFile {
+            path: "legacy.parquet",
+            days: vec![RAW_DAY; 3],
+            micros: vec![raw_ts(0), raw_ts(1), raw_ts(2)],
+            legacy: true,
+            stats: Some(dates_stats(
+                3,
+                ("1000-03-01", "1000-03-01"),
+                Some(("1000-03-01T01:02:03.123Z", "1000-03-01T01:02:03.125Z")),
+                true,
+            )),
+        }])
+        .await?;
+        let session = fixture.session(&Default::default())?;
+        let row = |ms: i64| {
+            vec![
+                "1000-03-01".to_string(),
+                format!("1000-03-01T01:02:03.{}Z", 123 + ms),
+            ]
+        };
+        let upper = corrected_ts(1);
+        for (filter, expected) in [
+            (
+                "d = DATE '1000-03-01'".to_string(),
+                vec![row(0), row(1), row(2)],
+            ),
+            (
+                format!("d = DATE '1000-03-01' AND ts <= to_timestamp_micros({upper})"),
+                vec![row(0), row(1)],
+            ),
+            (format!("ts = to_timestamp_micros({upper})"), vec![row(1)]),
+            (
+                "d IS NOT NULL AND ts < to_timestamp_micros(0)".to_string(),
+                vec![row(0), row(1), row(2)],
+            ),
+        ] {
+            assert_eq!(
+                sql_rows(
+                    &session,
+                    &format!("SELECT d, ts FROM legacy_rebase WHERE {filter} ORDER BY ts")
+                )
+                .await?,
+                expected,
+                "filter: {filter}"
+            );
+        }
+        Ok(())
+    }
+
+    /// (vii) A column-mapped table (name mode) whose log statistics, keyed by the physical column
+    /// name, make the date a constant.
+    #[tokio::test]
+    async fn test_spark_legacy_date_with_name_column_mapping_and_constant_stats() -> TestResult {
+        let store_url = Url::parse("memory:///")?;
+        let log_store =
+            crate::logstore::logstore_for(&store_url, crate::logstore::StorageConfig::default())?;
+        let table = crate::operations::create::CreateBuilder::new()
+            .with_log_store(log_store.clone())
+            .with_columns([crate::kernel::StructField::new(
+                "d",
+                crate::kernel::DataType::Primitive(crate::kernel::PrimitiveType::Date),
+                true,
+            )])
+            .with_configuration([("delta.columnMapping.mode", Some("name"))])
+            .await?;
+        let physical_name = table
+            .snapshot()?
+            .schema()
+            .field("d")
+            .expect("logical date field")
+            .physical_name(ColumnMappingMode::Name)
+            .to_string();
+        assert_ne!(physical_name, "d");
+        let schema = Arc::new(Schema::new(vec![Field::new(
+            &physical_name,
+            DataType::Date32,
+            true,
+        )]));
+        let batch = RecordBatch::try_new(
+            schema,
+            vec![Arc::new(Date32Array::from(vec![RAW_DAY, RAW_DAY]))],
+        )?;
+        let fixture = upload_commit_provider_fixture(
+            &table,
+            log_store,
+            [(
+                write_arrow_test_parquet(
+                    &batch,
+                    vec![
+                        KeyValue::new("org.apache.spark.version".into(), Some("4.2.0".into())),
+                        KeyValue::new(
+                            "org.apache.spark.legacyDateTime".into(),
+                            Some(String::new()),
+                        ),
+                        KeyValue::new("org.apache.spark.timeZone".into(), Some("UTC".into())),
+                    ],
+                )?,
+                crate::kernel::Add {
+                    path: "column-mapped.parquet".into(),
+                    data_change: true,
+                    stats: Some(format!(
+                        r#"{{"numRecords":2,"minValues":{{"{physical_name}":"1000-03-01"}},"maxValues":{{"{physical_name}":"1000-03-01"}},"nullCount":{{"{physical_name}":0}}}}"#
+                    )),
+                    ..Default::default()
+                },
+            )],
+        )
+        .await?;
+        let session = fixture.session(&Default::default())?;
+        for filter in [
+            "d = DATE '1000-03-01'",
+            "d < DATE '2000-01-01'",
+            "d IS NOT NULL",
+        ] {
+            assert_eq!(
+                sql_rows(
+                    &session,
+                    &format!("SELECT d FROM legacy_rebase WHERE {filter}")
+                )
+                .await?,
+                vec![vec!["1000-03-01".to_string()]; 2],
+                "filter: {filter}"
+            );
+        }
+        assert!(
+            sql_rows(
+                &session,
+                "SELECT d FROM legacy_rebase WHERE d = DATE '1000-03-06'"
+            )
+            .await?
+            .is_empty()
+        );
+        Ok(())
+    }
+
+    /// (viii) The same LEGACY data, with log statistics that make DataFusion substitute a
+    /// constant for `d` and with statistics that do not. The values are right either way, so the
+    /// conversion does not depend on DataFusion's substitution rule. `bytes_scanned` shows which
+    /// case each is: a substituted column is not read from the file.
+    #[tokio::test]
+    async fn test_spark_legacy_values_do_not_depend_on_constant_substitution() -> TestResult {
+        let exact = dates_stats(3, ("1000-03-01", "1000-03-01"), None, true);
+        let cases = [
+            ("exact min == max, exact null count 0", exact.clone(), true),
+            (
+                "absent null count",
+                dates_stats(3, ("1000-03-01", "1000-03-01"), None, false),
+                false,
+            ),
+            (
+                "min != max",
+                dates_stats(3, ("1000-02-01", "1000-04-01"), None, true),
+                false,
+            ),
+            ("no statistics", String::new(), false),
+        ];
+        for (name, stats, substituted) in cases {
+            let fixture = legacy_dates_fixture(vec![DatesFile {
+                path: "legacy.parquet",
+                days: vec![RAW_DAY; 3],
+                micros: vec![i64::from(RAW_DAY) * MICROS_PER_DAY + time_of_day(0); 3],
+                legacy: true,
+                stats: (!stats.is_empty()).then_some(stats),
+            }])
+            .await?;
+            let session = fixture.session(&Default::default())?;
+            let plan = session
+                .sql("SELECT d FROM legacy_rebase WHERE d = DATE '1000-03-01'")
+                .await?
+                .create_physical_plan()
+                .await?;
+            let batches = collect(Arc::clone(&plan), session.task_ctx()).await?;
+            let rows: usize = batches.iter().map(RecordBatch::num_rows).sum();
+            assert_eq!(rows, 3, "{name}");
+            for batch in &batches {
+                assert!(
+                    batch
+                        .column(0)
+                        .as_primitive::<arrow::datatypes::Date32Type>()
+                        .iter()
+                        .all(|day| day == Some(CORRECTED_DAY)),
+                    "{name}"
+                );
+            }
+            let mut bytes_scanned = None;
+            plan.apply(|node| {
+                if node.downcast_ref::<DataSourceExec>().is_some() {
+                    bytes_scanned = node
+                        .metrics()
+                        .and_then(|metrics| metrics.sum_by_name("bytes_scanned"))
+                        .map(|metric| metric.as_usize());
+                }
+                Ok(datafusion::common::tree_node::TreeNodeRecursion::Continue)
+            })?;
+            assert_eq!(
+                bytes_scanned == Some(0),
+                substituted,
+                "{name}: bytes_scanned = {bytes_scanned:?}"
+            );
+        }
+        Ok(())
+    }
+
+    /// (ix) Temporal TopK over LEGACY and CORRECTED files, in both file orders, both sort
+    /// directions and with row filters pushed down. The raw and the rebased order differ.
+    #[tokio::test]
+    async fn test_temporal_topk_asc_and_desc_over_mixed_files() -> TestResult {
+        for reverse_file_order in [false, true] {
+            let fixture = discriminating_topk_fixture(reverse_file_order).await?;
+            let overrides = std::collections::HashMap::from([
+                ("datafusion.execution.target_partitions".into(), "1".into()),
+                ("datafusion.execution.parquet.pruning".into(), "true".into()),
+                (
+                    "datafusion.execution.parquet.pushdown_filters".into(),
+                    "true".into(),
+                ),
+                (
+                    "datafusion.execution.parquet.enable_page_index".into(),
+                    "true".into(),
+                ),
+            ]);
+            let session = fixture.session(&overrides)?;
+            let row = |kind: &str, date: &str| vec![kind.to_string(), date.to_string()];
+            let corrected_a = row("corrected-a", "0000-12-31");
+            let corrected_z = row("corrected-z", "0000-12-31");
+            let legacy = row("legacy", "0001-01-01");
+            for (order, limit, expected) in [
+                ("d ASC, kind ASC", 1, vec![corrected_a.clone()]),
+                (
+                    "d ASC, kind ASC",
+                    3,
+                    vec![corrected_a.clone(), corrected_z.clone(), legacy.clone()],
+                ),
+                ("d DESC, kind ASC", 1, vec![legacy.clone()]),
+                (
+                    "d DESC, kind ASC",
+                    3,
+                    vec![legacy.clone(), corrected_a.clone(), corrected_z.clone()],
+                ),
+            ] {
+                let sql = format!(
+                    "SELECT kind, CAST(d AS STRING) AS date_string FROM legacy_rebase \
+                     ORDER BY {order} LIMIT {limit}"
+                );
+                assert_eq!(
+                    sql_rows(&session, &sql).await?,
+                    expected,
+                    "reverse_file_order={reverse_file_order}: {sql}"
+                );
+            }
+        }
+        Ok(())
+    }
+
+    /// Every Parquet pruning feature on at once, over LEGACY files whose raw footer statistics,
+    /// page index and bloom filters disagree with the logical values. No matching row may be
+    /// pruned or filtered out, and no raw value may match.
+    #[tokio::test]
+    async fn test_spark_legacy_rows_survive_all_parquet_pruning_at_once() -> TestResult {
+        let (table, log_store) = create_provider_fixture_table(
+            vec![crate::kernel::StructField::new(
+                "d",
+                crate::kernel::DataType::Primitive(crate::kernel::PrimitiveType::Date),
+                true,
+            )],
+            &[],
+        )
+        .await?;
+        let schema = Arc::new(Schema::new(vec![Field::new("d", DataType::Date32, true)]));
+        // Raw -719_164 is 0001-01-01 rebased; raw -354_221 is 1000-03-01.
+        let raw_days = vec![Some(-719_164), Some(-354_221), Some(0), Some(20_790), None];
+        let batch = RecordBatch::try_new(
+            Arc::clone(&schema),
+            vec![Arc::new(Date32Array::from(raw_days))],
+        )?;
+        let properties = WriterProperties::builder()
+            .set_key_value_metadata(Some(vec![
+                KeyValue::new("org.apache.spark.version".into(), Some("4.2.0".into())),
+                KeyValue::new(
+                    "org.apache.spark.legacyDateTime".into(),
+                    Some(String::new()),
+                ),
+            ]))
+            .set_statistics_enabled(EnabledStatistics::Page)
+            .set_bloom_filter_enabled(true)
+            .set_max_row_group_row_count(Some(1))
+            .set_data_page_row_count_limit(1)
+            .build();
+        let mut bytes = Vec::new();
+        let mut writer = ArrowWriter::try_new(&mut bytes, schema, Some(properties))?;
+        writer.write(&batch)?;
+        writer.close()?;
+        let fixture = upload_commit_provider_fixture(
+            &table,
+            log_store,
+            [(
+                bytes,
+                crate::kernel::Add {
+                    path: "legacy.parquet".into(),
+                    data_change: true,
+                    ..Default::default()
+                },
+            )],
+        )
+        .await?;
+        let overrides = std::collections::HashMap::from(
+            [
+                "datafusion.execution.parquet.pruning",
+                "datafusion.execution.parquet.enable_page_index",
+                "datafusion.execution.parquet.pushdown_filters",
+                "datafusion.execution.parquet.reorder_filters",
+                "datafusion.execution.parquet.bloom_filter_on_read",
+            ]
+            .map(|key| (key.to_string(), "true".to_string())),
+        );
+        let session = fixture.session(&overrides)?;
+        let one = |date: &str| vec![vec![date.to_string()]];
+        for (filter, expected) in [
+            ("d = DATE '0001-01-01'", one("0001-01-01")),
+            ("d = DATE '1000-03-01'", one("1000-03-01")),
+            (
+                "d IN (DATE '0001-01-01', DATE '1000-03-01')",
+                vec![
+                    vec!["0001-01-01".to_string()],
+                    vec!["1000-03-01".to_string()],
+                ],
+            ),
+            (
+                "d < DATE '1000-03-02'",
+                vec![
+                    vec!["0001-01-01".to_string()],
+                    vec!["1000-03-01".to_string()],
+                ],
+            ),
+            (
+                "d BETWEEN DATE '1000-03-01' AND DATE '1970-01-01'",
+                vec![
+                    vec!["1000-03-01".to_string()],
+                    vec!["1970-01-01".to_string()],
+                ],
+            ),
+            (
+                "d = DATE '0001-01-01' OR d = DATE '1970-01-01'",
+                vec![
+                    vec!["0001-01-01".to_string()],
+                    vec!["1970-01-01".to_string()],
+                ],
+            ),
+            (
+                "NOT (d = DATE '0001-01-01') AND d < DATE '1970-01-02'",
+                vec![
+                    vec!["1000-03-01".to_string()],
+                    vec!["1970-01-01".to_string()],
+                ],
+            ),
+            ("d IS NULL", vec![vec!["NULL".to_string()]]),
+        ] {
+            let sql = format!(
+                "SELECT COALESCE(CAST(d AS STRING), 'NULL') FROM legacy_rebase WHERE {filter} ORDER BY 1"
+            );
+            let mut expected = expected;
+            expected.sort();
+            assert_eq!(
+                sql_rows(&session, &sql).await?,
+                expected,
+                "filter: {filter}"
+            );
+        }
+        // The raw hybrid-calendar values must not match.
+        for raw in ["0000-12-30", "1000-03-06"] {
+            assert!(
+                sql_rows(
+                    &session,
+                    &format!("SELECT d FROM legacy_rebase WHERE d = DATE '{raw}'")
+                )
+                .await?
+                .is_empty(),
+                "raw {raw} matched"
+            );
+        }
+        Ok(())
+    }
+
+    /// `files` LEGACY files of three rows each. Even ones hold one raw date and have exact constant
+    /// log statistics for it; odd ones hold three different raw dates and none. Returns the
+    /// expected logical `d` values, sorted.
+    async fn many_legacy_files(
+        files: usize,
+    ) -> TestResult<(SparkLegacyRebaseFixture, Vec<Vec<String>>)> {
+        let mut datas = Vec::new();
+        let mut expected = Vec::new();
+        for index in 0..files {
+            let constant = index % 2 == 0;
+            // Raw -719_164 reads as 0001-01-01 and raw -354_221 as 1000-03-01.
+            let days = if constant {
+                vec![RAW_DAY; 3]
+            } else {
+                vec![-719_164, RAW_DAY, 0]
+            };
+            expected.extend(days.iter().map(|day| {
+                vec![
+                    match *day {
+                        -719_164 => "0001-01-01",
+                        RAW_DAY => "1000-03-01",
+                        _ => "1970-01-01",
+                    }
+                    .to_string(),
+                ]
+            }));
+            datas.push(DatesFile {
+                path: Box::leak(format!("legacy-{index:03}.parquet").into_boxed_str()),
+                micros: days
+                    .iter()
+                    .map(|day| i64::from(*day) * MICROS_PER_DAY)
+                    .collect(),
+                days,
+                legacy: true,
+                stats: constant.then(|| {
+                    dates_stats(3, ("1000-03-01", "1000-03-01"), None, true)
+                        .replace(r#","ts":0"#, "")
+                }),
+            });
+        }
+        expected.sort();
+        Ok((legacy_dates_fixture(datas).await?, expected))
+    }
+
+    /// A fresh execution of `plan`, as DataFusion re-runs a plan (a recursive query does): every
+    /// node is reset, so the scans get new queues of files. The reader factories, expression
+    /// adapters and everything else in the plan are the same ones, so two such copies running at
+    /// once share all that the guard might wrongly share.
+    fn rerun(plan: &Arc<dyn ExecutionPlan>) -> TestResult<Arc<dyn ExecutionPlan>> {
+        Ok(Arc::clone(plan)
+            .transform_up(|node| {
+                Ok(datafusion::common::tree_node::Transformed::yes(
+                    node.reset_state()?,
+                ))
+            })?
+            .data)
+    }
+
+    fn partitions_overrides(partitions: usize) -> std::collections::HashMap<String, String> {
+        std::collections::HashMap::from([(
+            "datafusion.execution.target_partitions".to_string(),
+            partitions.to_string(),
+        )])
+    }
+
+    /// Concurrent runs of a multi-partition scan never fail each other's coverage check. Many
+    /// LEGACY files, four partitions, a repartition above the scan, and 60 runs, eight at a time,
+    /// of the same plan and of fresh plans.
+    #[tokio::test]
+    async fn test_spark_legacy_coverage_guard_survives_concurrent_partitions() -> TestResult {
+        let (fixture, expected) = many_legacy_files(16).await?;
+        let session = fixture.session(&partitions_overrides(4))?;
+        let sql = "SELECT CAST(d AS STRING) FROM legacy_rebase ORDER BY 1";
+        let plan = session.sql(sql).await?.create_physical_plan().await?;
+
+        // The scan really is split over partitions, and every file open is tracked.
+        let mut file_groups = 0;
+        let mut guards = 0;
+        plan.apply(|node| {
+            guards += usize::from(node.name() == "RebaseCoverageExec");
+            if let Some(source) = node.downcast_ref::<DataSourceExec>()
+                && let Some((config, _)) = source.downcast_to_file_source::<ParquetSource>()
+            {
+                file_groups = file_groups.max(config.file_groups.len());
+            }
+            Ok(datafusion::common::tree_node::TreeNodeRecursion::Continue)
+        })?;
+        assert!(file_groups >= 4, "{file_groups} file groups");
+        assert_eq!(guards, 1, "one coverage guard on the scan");
+        let tracked_before = rebase::TRACKED_OPENS.load(std::sync::atomic::Ordering::Relaxed);
+
+        // A plan with a repartition runs once, so every run plans anew.
+        for _ in 0..8 {
+            let runs = (0..8).map(|_| {
+                let session = &session;
+                async move {
+                    let plan = session.sql(sql).await?.create_physical_plan().await?;
+                    TestResult::Ok(collect(plan, session.task_ctx()).await?)
+                }
+            });
+            for batches in futures::future::try_join_all(runs).await? {
+                assert_eq!(batches_as_rows(&batches)?, expected);
+            }
+        }
+        let tracked =
+            rebase::TRACKED_OPENS.load(std::sync::atomic::Ordering::Relaxed) - tracked_before;
+        assert!(tracked >= 64 * 16, "{tracked} tracked opens");
+
+        // One planned query, run many times at once through reset copies of the plan.
+        let shared = session.sql(sql).await?.create_physical_plan().await?;
+        for _ in 0..4 {
+            let runs = (0..8).map(|_| {
+                let plan = rerun(&shared);
+                let session = &session;
+                async move { TestResult::Ok(collect(plan?, session.task_ctx()).await?) }
+            });
+            for batches in futures::future::try_join_all(runs).await? {
+                assert_eq!(batches_as_rows(&batches)?, expected);
+            }
+        }
+        Ok(())
+    }
+
+    fn batches_as_rows(batches: &[RecordBatch]) -> TestResult<Vec<Vec<String>>> {
+        let mut rows = Vec::new();
+        for batch in batches {
+            for row in 0..batch.num_rows() {
+                rows.push(vec![arrow::util::display::array_value_to_string(
+                    batch.column(0),
+                    row,
+                )?]);
+            }
+        }
+        Ok(rows)
+    }
+
+    /// Legitimate early exits are not violations: a LIMIT that stops the scan (pushed into the
+    /// source or not), TopK, a stream that is dropped part way, a task that is cancelled, and an
+    /// earlier run that was abandoned. Opens that were planned and never finished leave tokens
+    /// behind in their own run only.
+    #[tokio::test]
+    async fn test_spark_legacy_early_exit_and_cancellation_are_not_violations() -> TestResult {
+        let (fixture, expected) = many_legacy_files(24).await?;
+        let session = fixture.session(&partitions_overrides(4))?;
+        let mut pushed_limit = false;
+        for sql in [
+            "SELECT d FROM legacy_rebase LIMIT 1",
+            "SELECT d FROM legacy_rebase LIMIT 5",
+            "SELECT d FROM legacy_rebase ORDER BY d LIMIT 1",
+            "SELECT d FROM legacy_rebase ORDER BY d DESC LIMIT 2",
+            "SELECT d FROM legacy_rebase WHERE d > DATE '1000-01-01' LIMIT 3",
+        ] {
+            for _ in 0..12 {
+                let plan = session.sql(sql).await?.create_physical_plan().await?;
+                plan.apply(|node| {
+                    if let Some(source) = node.downcast_ref::<DataSourceExec>()
+                        && let Some((config, _)) = source.downcast_to_file_source::<ParquetSource>()
+                    {
+                        pushed_limit |= config.limit.is_some();
+                    }
+                    Ok(datafusion::common::tree_node::TreeNodeRecursion::Continue)
+                })?;
+                let rows: usize = collect(plan, session.task_ctx())
+                    .await
+                    .map_err(|err| format!("{sql}: {err}"))?
+                    .iter()
+                    .map(RecordBatch::num_rows)
+                    .sum();
+                assert!(rows >= 1, "{sql}");
+            }
+        }
+        assert!(pushed_limit, "a LIMIT should reach the Parquet source");
+
+        // A stream that is dropped after its first batch, and a task that is cancelled.
+        let sql = "SELECT d FROM legacy_rebase";
+        let plan = session.sql(sql).await?.create_physical_plan().await?;
+        let mut stream = datafusion::physical_plan::execute_stream(plan, session.task_ctx())?;
+        assert!(futures::StreamExt::next(&mut stream).await.is_some());
+        drop(stream);
+        for _ in 0..10 {
+            let plan = session.sql(sql).await?.create_physical_plan().await?;
+            let ctx = session.task_ctx();
+            let task = tokio::spawn(async move { collect(plan, ctx).await });
+            tokio::task::yield_now().await;
+            task.abort();
+            let _ = task.await;
+        }
+
+        // The abandoned runs do not poison a later one.
+        let rows = sql_rows(
+            &session,
+            "SELECT CAST(d AS STRING) FROM legacy_rebase ORDER BY 1",
+        )
+        .await?;
+        assert_eq!(rows, expected);
+        Ok(())
+    }
+
+    /// Running the same physical plan again after a run that failed with an injected fault: the
+    /// failed run leaves nothing behind that fails the next one. The fault hits the first LEGACY
+    /// file of the first run only.
+    #[tokio::test]
+    async fn test_spark_legacy_plan_runs_again_after_an_injected_failure() -> TestResult {
+        use crate::datafile::rebase::{AdapterFault, inject_adapter_fault_once};
+
+        let fixture = legacy_dates_fixture(vec![DatesFile {
+            path: "legacy.parquet",
+            days: vec![RAW_DAY],
+            micros: vec![i64::from(RAW_DAY) * MICROS_PER_DAY + time_of_day(0)],
+            legacy: true,
+            stats: None,
+        }])
+        .await?;
+        // One partition, so the plan has no repartition and can run again.
+        let session = fixture.session(&partitions_overrides(1))?;
+        for sql in [
+            "SELECT CAST(d AS STRING) FROM legacy_rebase",
+            // Raw statistics would prune the file for this one: an unconverted run is silent.
+            "SELECT CAST(d AS STRING) FROM legacy_rebase WHERE d = DATE '1000-03-01'",
+        ] {
+            for fault in [
+                AdapterFault::DropKey,
+                AdapterFault::UnknownKey,
+                AdapterFault::Bypass,
+            ] {
+                let plan = session.sql(sql).await?.create_physical_plan().await?;
+                let faulty = inject_adapter_fault_once(plan, fault)?;
+                collect(Arc::clone(&faulty), session.task_ctx())
+                    .await
+                    .expect_err(&format!("{fault:?} must fail the first run: {sql}"));
+                for run in 1..=3 {
+                    let rows: usize = collect(rerun(&faulty)?, session.task_ctx())
+                        .await
+                        .map_err(|err| {
+                            format!("{fault:?} run {run} after the failure: {sql}: {err}")
+                        })?
+                        .iter()
+                        .map(RecordBatch::num_rows)
+                        .sum();
+                    assert_eq!(rows, 1, "{fault:?} run {run}: {sql}");
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Missing coverage is an error, never a no-op: a scan whose coverage guard was removed does
+    /// not silently read its files. A LEGACY file cannot be opened outside of a coverage scope, and
+    /// a scan whose consumer converts needs a record of every file it opened.
+    #[tokio::test]
+    async fn test_spark_legacy_scan_without_its_coverage_guard_fails_loudly() -> TestResult {
+        fn without_guards(plan: Arc<dyn ExecutionPlan>) -> TestResult<Arc<dyn ExecutionPlan>> {
+            Ok(plan
+                .transform_up(|node| {
+                    Ok(match node.downcast_ref::<rebase::RebaseCoverageExec>() {
+                        Some(guard) => datafusion::common::tree_node::Transformed::yes(Arc::clone(
+                            guard.input(),
+                        )),
+                        None => datafusion::common::tree_node::Transformed::no(node),
+                    })
+                })?
+                .data)
+        }
+
+        // A LEGACY file read through its expression adapter.
+        let fixture = legacy_dates_fixture(vec![DatesFile {
+            path: "legacy.parquet",
+            days: vec![RAW_DAY],
+            micros: vec![i64::from(RAW_DAY) * MICROS_PER_DAY],
+            legacy: true,
+            stats: None,
+        }])
+        .await?;
+        let session = fixture.session(&partitions_overrides(1))?;
+        let plan = session
+            .sql("SELECT d FROM legacy_rebase")
+            .await?
+            .create_physical_plan()
+            .await?;
+        let healthy = collect(rerun(&plan)?, session.task_ctx()).await?;
+        assert_eq!(healthy.iter().map(RecordBatch::num_rows).sum::<usize>(), 1);
+        let err = collect(
+            rerun(&without_guards(Arc::clone(&plan))?)?,
+            session.task_ctx(),
+        )
+        .await
+        .expect_err("a LEGACY file must not be read without coverage")
+        .to_string();
+        assert!(err.contains("outside of a coverage scope"), "{err}");
+
+        // A deletion vector scan, which needs a record of every file it opened.
+        let (_dir, table) =
+            legacy_deletion_vector_table(vec![RAW_DAY, RAW_DAY], 1, r#"{"numRecords":2}"#, false)
+                .await?;
+        let session = SessionContext::new();
+        session.register_table("legacy_dv", table.table_provider().await?)?;
+        let plan = session
+            .sql("SELECT d FROM legacy_dv")
+            .await?
+            .create_physical_plan()
+            .await?;
+        let healthy = collect(rerun(&plan)?, session.task_ctx()).await?;
+        assert_eq!(healthy.iter().map(RecordBatch::num_rows).sum::<usize>(), 1);
+        let err = collect(
+            rerun(&without_guards(Arc::clone(&plan))?)?,
+            session.task_ctx(),
+        )
+        .await
+        .expect_err("a deletion vector scan must not read files without coverage")
+        .to_string();
+        assert!(err.contains("outside of a coverage scope"), "{err}");
+        Ok(())
+    }
+
+    /// Two runs of the same deletion vector plan over the same file at the same time, one of them
+    /// with its conversion skipped. The skipped run must fail and must not return raw values, and
+    /// the healthy run must not be affected: each stream is bound to the open of its own run.
+    #[tokio::test]
+    async fn test_spark_legacy_concurrent_deletion_vector_runs_are_independent() -> TestResult {
+        let (_dir, table) =
+            legacy_deletion_vector_table(vec![RAW_DAY, RAW_DAY], 1, r#"{"numRecords":2}"#, false)
+                .await?;
+        let session = SessionContext::new();
+        session.register_table("legacy_dv", table.table_provider().await?)?;
+        let healthy = session
+            .sql("SELECT CAST(d AS STRING) FROM legacy_dv")
+            .await?
+            .create_physical_plan()
+            .await?;
+        let skipping = healthy
+            .clone()
+            .transform_up(|node| {
+                Ok(match node.downcast_ref::<exec::DeltaScanExec>() {
+                    Some(scan) => datafusion::common::tree_node::Transformed::yes(Arc::new(
+                        scan.clone().with_skipped_decoded_rebase(),
+                    )
+                        as Arc<dyn ExecutionPlan>),
+                    None => datafusion::common::tree_node::Transformed::no(node),
+                })
+            })?
+            .data;
+        for round in 0..30 {
+            // Alternate which run starts first.
+            let (ok, skipped) = if round % 2 == 0 {
+                futures::future::join(
+                    collect(rerun(&healthy)?, session.task_ctx()),
+                    collect(rerun(&skipping)?, session.task_ctx()),
+                )
+                .await
+            } else {
+                let (skipped, ok) = futures::future::join(
+                    collect(rerun(&skipping)?, session.task_ctx()),
+                    collect(rerun(&healthy)?, session.task_ctx()),
+                )
+                .await;
+                (ok, skipped)
+            };
+            let ok = ok?;
+            assert_eq!(ok.iter().map(RecordBatch::num_rows).sum::<usize>(), 1);
+            assert_eq!(
+                arrow::util::display::array_value_to_string(ok[0].column(0), 0)?,
+                "1000-03-01"
+            );
+            let err = skipped.expect_err("the run that skipped its conversion must fail");
+            assert!(
+                err.to_string().contains("without calendar rebasing"),
+                "{err}"
+            );
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_spark_legacy_filters_survive_all_parquet_pruning_paths() -> TestResult {
+        let fixture = spark_legacy_rebase_fixture().await?;
+        let configurations = [
+            (
+                "row-group statistics",
+                "datafusion.execution.parquet.pruning",
+            ),
+            (
+                "page index",
+                "datafusion.execution.parquet.enable_page_index",
+            ),
+            (
+                "pushed row filter",
+                "datafusion.execution.parquet.pushdown_filters",
+            ),
+            (
+                "bloom filter",
+                "datafusion.execution.parquet.bloom_filter_on_read",
+            ),
+        ];
+        for (_name, enabled_feature) in configurations {
+            let overrides = only_parquet_feature_enabled(enabled_feature);
+            let session = fixture.session(&overrides)?;
+            let batches = session
+                .sql(
+                    "SELECT kind, CAST(d AS STRING) AS d FROM legacy_rebase \
+                     WHERE d = DATE '0001-01-01' ORDER BY kind",
+                )
+                .await?
+                .collect()
+                .await?;
+            let expected = vec![
+                "+-----------+------------+",
+                "| kind      | d          |",
+                "+-----------+------------+",
+                "| corrected | 0001-01-01 |",
+                "| legacy    | 0001-01-01 |",
+                "+-----------+------------+",
+            ];
+            assert_batches_sorted_eq!(&expected, &batches);
+
+            let count = session
+                .sql("SELECT count(*) AS n FROM legacy_rebase WHERE d < DATE '1000-01-01'")
+                .await?
+                .collect()
+                .await?;
+            assert_batches_sorted_eq!(&["+---+", "| n |", "+---+", "| 2 |", "+---+"], &count);
+
+            let timestamps = session
+                .sql(
+                    "SELECT kind FROM legacy_rebase \
+                     WHERE ts = to_timestamp_micros(-62135596800000000) ORDER BY kind",
+                )
+                .await?
+                .collect()
+                .await?;
+            assert_batches_sorted_eq!(
+                &[
+                    "+-----------+",
+                    "| kind      |",
+                    "+-----------+",
+                    "| corrected |",
+                    "| legacy    |",
+                    "+-----------+",
+                ],
+                &timestamps
+            );
+        }
+        Ok(())
+    }
+
+    fn only_parquet_feature_enabled(
+        enabled_feature: &str,
+    ) -> std::collections::HashMap<String, String> {
+        [
+            "datafusion.execution.parquet.pruning",
+            "datafusion.execution.parquet.enable_page_index",
+            "datafusion.execution.parquet.pushdown_filters",
+            "datafusion.execution.parquet.bloom_filter_on_read",
+        ]
+        .into_iter()
+        .map(|feature| {
+            (
+                feature.to_string(),
+                (feature == enabled_feature).to_string(),
+            )
+        })
+        .collect()
+    }
+
+    fn parquet_source_filter_strings(plan: &Arc<dyn ExecutionPlan>, found: &mut Vec<String>) {
+        if let Some(source) = plan.downcast_ref::<DataSourceExec>()
+            && let Some((_, parquet)) = source.downcast_to_file_source::<ParquetSource>()
+            && let Some(filter) = parquet.filter()
+        {
+            found.push(filter.to_string());
+        }
+        for child in plan.children() {
+            parquet_source_filter_strings(child, found);
+        }
+    }
+
+    fn parquet_metric_by_file(
+        plan: &Arc<dyn ExecutionPlan>,
+        metric_name: &str,
+        filename: &str,
+    ) -> usize {
+        use datafusion::physical_plan::metrics::MetricValue;
+
+        let own = plan
+            .metrics()
+            .into_iter()
+            .flat_map(|metrics| metrics.iter().cloned().collect::<Vec<_>>())
+            .filter(|metric| {
+                metric.value().name() == metric_name
+                    && metric.labels().iter().any(|label| {
+                        label.name() == "filename" && label.value().ends_with(filename)
+                    })
+            })
+            .map(|metric| match metric.value() {
+                MetricValue::PruningMetrics {
+                    pruning_metrics, ..
+                } => pruning_metrics.pruned(),
+                MetricValue::Count { count, .. } => count.value(),
+                _ => 0,
+            })
+            .sum::<usize>();
+        own + plan
+            .children()
+            .into_iter()
+            .map(|child| parquet_metric_by_file(child, metric_name, filename))
+            .sum::<usize>()
+    }
+
+    #[tokio::test]
+    async fn test_pruning_isolated_per_file_and_physical_leaf() -> TestResult {
+        let fixture = spark_legacy_rebase_fixture().await?;
+        let session = fixture.session(&Default::default())?;
+        let plan = session
+            .sql("SELECT d FROM legacy_rebase WHERE d = DATE '0001-01-01'")
+            .await?
+            .create_physical_plan()
+            .await?;
+        let mut predicates = Vec::new();
+        parquet_source_predicates(&plan, &mut predicates);
+        assert_eq!(predicates.len(), 1, "one source per store: {predicates:?}");
+        assert!(predicates[0].1, "the source must retain the predicate");
+        assert!(
+            ["corrected.parquet", "legacy.parquet"]
+                .iter()
+                .all(|name| { predicates[0].0.iter().any(|path| path.ends_with(name)) }),
+            "both files must share the source: {predicates:?}"
+        );
+
+        for (metric, overrides) in [
+            (
+                "row_groups_pruned_statistics",
+                std::collections::HashMap::from([
+                    ("datafusion.execution.parquet.pruning".into(), "true".into()),
+                    (
+                        "datafusion.execution.parquet.enable_page_index".into(),
+                        "false".into(),
+                    ),
+                ]),
+            ),
+            (
+                "page_index_rows_pruned",
+                std::collections::HashMap::from([
+                    (
+                        "datafusion.execution.parquet.pruning".into(),
+                        "false".into(),
+                    ),
+                    (
+                        "datafusion.execution.parquet.enable_page_index".into(),
+                        "true".into(),
+                    ),
+                ]),
+            ),
+        ] {
+            let session = fixture.session(&overrides)?;
+            let plan = session
+                .sql("SELECT d FROM legacy_rebase WHERE d = DATE '0500-01-01'")
+                .await?
+                .create_physical_plan()
+                .await?;
+            let batches = collect(Arc::clone(&plan), session.task_ctx()).await?;
+            assert_eq!(batches.iter().map(RecordBatch::num_rows).sum::<usize>(), 0);
+            assert_eq!(
+                parquet_metric_by_file(&plan, metric, "legacy.parquet"),
+                0,
+                "LEGACY file used unsafe {metric} pruning"
+            );
+            assert!(
+                parquet_metric_by_file(&plan, metric, "corrected.parquet") > 0,
+                "CORRECTED file did not retain {metric} pruning"
+            );
+        }
+
+        // This file has LEGACY DATE but CORRECTED INT96. A predicate on INT96 remains fully
+        // available to Parquet despite the unrelated DATE marker in the same footer.
+        let corrected_micros = micros(REBASE_TEST_CORRECTED_DAYS);
+        let fixture = physical_temporal_fixture(PhysicalTemporalFile {
+            version: "4.2.0",
+            timezone: "Etc/UTC",
+            legacy_datetime: true,
+            legacy_int96: false,
+            created_by: None,
+            date_days: REBASE_TEST_RAW_DAYS,
+            int96_micros: corrected_micros,
+            adjusted_micros: None,
+            ntz_micros: corrected_micros,
+        })
+        .await?;
+        let session = fixture.session(&Default::default())?;
+        let dataframe = session
+            .sql(
+                "SELECT int96_ts FROM legacy_rebase \
+                 WHERE int96_ts = TIMESTAMP '1970-01-01T00:00:00Z'",
+            )
+            .await?;
+        let plan = dataframe.create_physical_plan().await?;
+        let mut predicates = Vec::new();
+        parquet_source_predicates(&plan, &mut predicates);
+        assert_eq!(predicates.len(), 1);
+        assert!(predicates[0].1, "CORRECTED INT96 predicate must push down");
+        let batches = dataframe.collect().await?;
+        assert_eq!(batches.iter().map(RecordBatch::num_rows).sum::<usize>(), 0);
+        Ok(())
+    }
+
+    fn int96_coercion_overrides() -> std::collections::HashMap<String, String> {
+        std::collections::HashMap::from([
+            (
+                "datafusion.execution.parquet.coerce_int96".into(),
+                "us".into(),
+            ),
+            (
+                "datafusion.execution.parquet.coerce_int96_tz".into(),
+                "UTC".into(),
+            ),
+            ("datafusion.execution.parquet.pruning".into(), "true".into()),
+            (
+                "datafusion.execution.parquet.enable_page_index".into(),
+                "true".into(),
+            ),
+            (
+                "datafusion.execution.parquet.bloom_filter_on_read".into(),
+                "true".into(),
+            ),
+            (
+                "datafusion.execution.parquet.pushdown_filters".into(),
+                "true".into(),
+            ),
+        ])
+    }
+
+    #[tokio::test]
+    async fn test_legacy_int96_pruning_survives_timezone_coercion() -> TestResult {
+        // Spark 3.0.x uses the corrected datetime policy and the LEGACY INT96 policy. Pick a
+        // literal between the hybrid and rebased values: raw INT96 statistics would reject every
+        // row even though every rebased timestamp satisfies the predicate.
+        let raw = i64::from(REBASE_TEST_RAW_DAYS[1]) * REBASE_TEST_MICROS_PER_DAY;
+        let corrected = i64::from(REBASE_TEST_CORRECTED_DAYS[1]) * REBASE_TEST_MICROS_PER_DAY;
+        let fixture = physical_temporal_fixture(PhysicalTemporalFile {
+            version: "3.0.3",
+            timezone: "UTC",
+            legacy_datetime: false,
+            legacy_int96: false,
+            created_by: None,
+            date_days: [0; 3],
+            int96_micros: [raw; 3],
+            adjusted_micros: None,
+            ntz_micros: [corrected; 3],
+        })
+        .await?;
+        let session = fixture.session(&int96_coercion_overrides())?;
+        let batches = session
+            .sql(&format!(
+                "SELECT int96_ts FROM legacy_rebase \
+                 WHERE int96_ts < to_timestamp_micros({})",
+                corrected + 1
+            ))
+            .await?
+            .collect()
+            .await?;
+        assert_eq!(
+            batches.iter().map(RecordBatch::num_rows).sum::<usize>(),
+            3,
+            "raw hybrid INT96 pruning dropped logically matching rows"
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_corrected_int96_keeps_pruning_with_timezone_coercion() -> TestResult {
+        // This mirrors the real file shape: legacyDateTime applies to DATE, while INT96 remains
+        // CORRECTED. Coercing INT96 to a tz-aware Arrow timestamp must not make it suspect.
+        let corrected = micros(REBASE_TEST_CORRECTED_DAYS);
+        let fixture = physical_temporal_fixture(PhysicalTemporalFile {
+            version: "4.2.0",
+            timezone: "UTC",
+            legacy_datetime: true,
+            legacy_int96: false,
+            created_by: None,
+            date_days: REBASE_TEST_RAW_DAYS,
+            int96_micros: corrected,
+            adjusted_micros: None,
+            ntz_micros: corrected,
+        })
+        .await?;
+        let session = fixture.session(&int96_coercion_overrides())?;
+        let plan = session
+            .sql(&format!(
+                "SELECT int96_ts FROM legacy_rebase \
+                 WHERE int96_ts < to_timestamp_micros({})",
+                corrected[0] - 1
+            ))
+            .await?
+            .create_physical_plan()
+            .await?;
+        let batches = collect(Arc::clone(&plan), session.task_ctx()).await?;
+        assert_eq!(batches.iter().map(RecordBatch::num_rows).sum::<usize>(), 0);
+        assert!(
+            parquet_metric_by_file(&plan, "pushdown_rows_pruned", "physical.parquet") > 0,
+            "CORRECTED INT96 lost row-filter pruning after timezone coercion"
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_temporal_topk_filter_reaches_parquet_but_remains_above_rebase() -> TestResult {
+        let fixture = spark_legacy_rebase_fixture().await?;
+        let session = fixture.session(&Default::default())?;
+        let plan = session
+            .sql(
+                "SELECT kind, CAST(d AS STRING) AS date_string FROM legacy_rebase \
+                 WHERE d >= DATE '0001-01-01' \
+                 ORDER BY legacy_rebase.d ASC NULLS LAST LIMIT 2",
+            )
+            .await?
+            .create_physical_plan()
+            .await?;
+
+        let mut predicates = Vec::new();
+        parquet_source_predicates(&plan, &mut predicates);
+        assert_eq!(predicates.len(), 1);
+        assert!(
+            predicates[0].1,
+            "temporal TopK dynamic filter did not reach Parquet: {}",
+            datafusion::physical_plan::displayable(plan.as_ref()).indent(true)
+        );
+        let mut source_filters = Vec::new();
+        parquet_source_filter_strings(&plan, &mut source_filters);
+        assert!(
+            source_filters
+                .iter()
+                .any(|filter| filter.contains("DynamicFilter")),
+            "Parquet predicate lacks the temporal TopK dynamic filter: {source_filters:?}"
+        );
+
+        let mut has_parent_filter = false;
+        plan.apply(|node| {
+            has_parent_filter |= node
+                .downcast_ref::<datafusion::physical_plan::filter::FilterExec>()
+                .is_some();
+            Ok(datafusion::common::tree_node::TreeNodeRecursion::Continue)
+        })?;
+        assert!(
+            rebase_adapter_installed(&plan),
+            "plan must convert through the rebase adapter"
+        );
+        assert!(
+            has_parent_filter,
+            "exact temporal filter must remain above the scan: {}",
+            datafusion::physical_plan::displayable(plan.as_ref()).indent(true)
+        );
+
+        let batches = collect(Arc::clone(&plan), session.task_ctx()).await?;
+        assert_batches_sorted_eq!(
+            [
+                "+-----------+-------------+",
+                "| kind      | date_string |",
+                "+-----------+-------------+",
+                "| corrected | 0001-01-01  |",
+                "| legacy    | 0001-01-01  |",
+                "+-----------+-------------+",
+            ],
+            &batches
+        );
+        Ok(())
+    }
+
+    async fn assert_desc_topk_uses_rebased_order(reverse_file_order: bool) -> TestResult {
+        let fixture = discriminating_topk_fixture(reverse_file_order).await?;
+        let overrides = std::collections::HashMap::from([
+            ("datafusion.execution.target_partitions".into(), "1".into()),
+            ("datafusion.execution.parquet.pruning".into(), "true".into()),
+            (
+                "datafusion.execution.parquet.pushdown_filters".into(),
+                "true".into(),
+            ),
+            (
+                "datafusion.execution.parquet.enable_page_index".into(),
+                "true".into(),
+            ),
+        ]);
+        let session = fixture.session(&overrides)?;
+        let plan = session
+            .sql(
+                "SELECT kind, CAST(d AS STRING) AS date_string FROM legacy_rebase \
+                 ORDER BY legacy_rebase.d DESC LIMIT 1",
+            )
+            .await?
+            .create_physical_plan()
+            .await?;
+        let mut source_filters = Vec::new();
+        parquet_source_filter_strings(&plan, &mut source_filters);
+        assert!(
+            source_filters
+                .iter()
+                .any(|filter| filter.contains("DynamicFilter")),
+            "DESC TopK did not reach Parquet: {source_filters:?}"
+        );
+        let batches = collect(plan, session.task_ctx()).await?;
+        assert_batches_sorted_eq!(
+            [
+                "+--------+-------------+",
+                "| kind   | date_string |",
+                "+--------+-------------+",
+                "| legacy | 0001-01-01  |",
+                "+--------+-------------+",
+            ],
+            &batches
+        );
+        // Raw ASC picks LEGACY while logical ASC picks corrected, so ASC discriminates rebasing
+        // but not the unsafe DESC TopK pruning path exercised here.
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_desc_topk_uses_rebased_order_across_corrected_and_legacy_files() -> TestResult {
+        assert_desc_topk_uses_rebased_order(false).await
+    }
+
+    #[tokio::test]
+    async fn test_desc_topk_uses_rebased_order_with_reversed_file_order() -> TestResult {
+        assert_desc_topk_uses_rebased_order(true).await
     }
 
     #[test]
