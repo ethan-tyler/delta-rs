@@ -16,7 +16,7 @@ use aws_config::profile::ProfileFileRegionProvider;
 use aws_config::sts::AssumeRoleProvider;
 use aws_credential_types::Credentials;
 use aws_credential_types::provider::error::CredentialsError;
-use aws_credential_types::provider::{ProvideCredentials, future};
+use aws_credential_types::provider::{ProvideCredentials, SharedCredentialsProvider, future};
 
 use deltalake_core::DeltaResult;
 use deltalake_core::logstore::object_store::aws::{AmazonS3ConfigKey, AwsCredential};
@@ -306,6 +306,17 @@ pub async fn resolve_credentials(options: &HashMap<String, String>) -> DeltaResu
         options: options.clone(),
     };
     let has_static_credentials = options_provider.credentials().is_ok();
+    let static_config = if has_static_credentials {
+        let mut loader = aws_config::from_env()
+            .credentials_provider(options_provider.clone())
+            .region(static_credentials_region_provider(&options_provider));
+        if let Some(profile_name) = options.get(constants::AWS_PROFILE) {
+            loader = loader.profile_name(profile_name);
+        }
+        Some(loader.load().await)
+    } else {
+        None
+    };
     let default_provider = if has_static_credentials {
         None
     } else {
@@ -315,14 +326,13 @@ pub async fn resolve_credentials(options: &HashMap<String, String>) -> DeltaResu
     let mut credentials_provider = match assume_role_arn(options) {
         Some(arn) => {
             debug!("Configuring AssumeRoleProvider with role arn: {arn}");
-            CredentialsProviderChain::first_try(
-                "AssumeRoleProvider",
-                AssumeRoleProvider::builder(arn)
-                    .session_name(assume_session_name(options))
-                    .build()
-                    .await,
-            )
-            .or_else("StorageOptions", options_provider.clone())
+            let mut builder =
+                AssumeRoleProvider::builder(arn).session_name(assume_session_name(options));
+            if let Some(config) = &static_config {
+                builder = builder.configure(config);
+            }
+            CredentialsProviderChain::first_try("AssumeRoleProvider", builder.build().await)
+                .or_else("StorageOptions", options_provider.clone())
         }
         None => CredentialsProviderChain::first_try("StorageOptions", options_provider.clone()),
     };
@@ -330,10 +340,14 @@ pub async fn resolve_credentials(options: &HashMap<String, String>) -> DeltaResu
         credentials_provider = credentials_provider.or_else("DefaultChain", default_provider);
     }
 
-    let mut loader = aws_config::from_env().credentials_provider(credentials_provider);
-    if has_static_credentials {
-        loader = loader.region(static_credentials_region_provider(&options_provider));
+    if let Some(config) = static_config {
+        return Ok(config
+            .into_builder()
+            .credentials_provider(SharedCredentialsProvider::new(credentials_provider))
+            .build());
     }
+
+    let mut loader = aws_config::from_env().credentials_provider(credentials_provider);
     if let Some(profile_name) = options.get(constants::AWS_PROFILE) {
         loader = loader.profile_name(profile_name);
     }
@@ -367,6 +381,34 @@ mod tests {
                 "test_secret".to_string(),
             ),
             (constants::AWS_REGION.to_string(), "us-west-2".to_string()),
+        ]);
+
+        let config = resolve_credentials(&options).await.unwrap();
+        assert_eq!(default_chain_builds(), 0);
+        assert_eq!(
+            config.region().map(|region| region.as_ref()),
+            Some("us-west-2")
+        );
+    }
+
+    #[tokio::test]
+    #[serial]
+    async fn static_assume_role_credentials_skip_the_default_chain() {
+        reset_default_chain_builds();
+        let options = HashMap::from([
+            (
+                constants::AWS_ACCESS_KEY_ID.to_string(),
+                "test_id".to_string(),
+            ),
+            (
+                constants::AWS_SECRET_ACCESS_KEY.to_string(),
+                "test_secret".to_string(),
+            ),
+            (constants::AWS_REGION.to_string(), "us-west-2".to_string()),
+            (
+                constants::AWS_IAM_ROLE_ARN.to_string(),
+                "arn:aws:iam::123456789012:role/test".to_string(),
+            ),
         ]);
 
         let config = resolve_credentials(&options).await.unwrap();
