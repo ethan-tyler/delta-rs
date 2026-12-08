@@ -2221,6 +2221,52 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn test_non_utc_timestamp_uses_spark_zone_table_and_1900_threshold() -> TestResult {
+        let adjusted = [-8_520_336_000_000_000, -2_208_988_800_000_000, 0];
+        let batch = physical_temporal_batch(PhysicalTemporalFile {
+            version: "4.2.0",
+            timezone: "America/Los_Angeles",
+            legacy_datetime: true,
+            legacy_int96: false,
+            created_by: None,
+            date_days: REBASE_TEST_CORRECTED_DAYS,
+            int96_micros: micros(REBASE_TEST_CORRECTED_DAYS),
+            adjusted_micros: Some(adjusted),
+            ntz_micros: adjusted,
+        })
+        .await?;
+        assert_eq!(
+            timestamp_values(&batch, "adjusted_ts"),
+            vec![
+                Some(-8_520_336_422_000_000),
+                Some(-2_208_988_800_000_000),
+                Some(0),
+            ]
+        );
+        assert_eq!(timestamp_values(&batch, "ntz"), adjusted.map(Some));
+
+        // Unknown zones are undecidable only when an actual pre-1900 value needs rebasing.
+        let no_rebase_needed = [-2_208_988_800_000_000, 0, 1_000_000];
+        let batch = physical_temporal_batch(PhysicalTemporalFile {
+            version: "4.2.0",
+            timezone: "Unknown/Not-In-Spark-Table",
+            legacy_datetime: true,
+            legacy_int96: false,
+            created_by: None,
+            date_days: REBASE_TEST_CORRECTED_DAYS,
+            int96_micros: micros(REBASE_TEST_CORRECTED_DAYS),
+            adjusted_micros: Some(no_rebase_needed),
+            ntz_micros: no_rebase_needed,
+        })
+        .await?;
+        assert_eq!(
+            timestamp_values(&batch, "adjusted_ts"),
+            no_rebase_needed.map(Some)
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn test_provider_rebases_nested_struct_list_map_large_and_fixed_lists() -> TestResult {
         use crate::kernel::{ArrayType, MapType, StructType};
         use arrow_array::builder::{

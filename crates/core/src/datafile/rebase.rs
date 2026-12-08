@@ -6,10 +6,9 @@
 
 use std::{
     collections::{HashMap, HashSet},
-    sync::Arc,
+    sync::{Arc, OnceLock},
 };
 
-use crate::{DeltaResult, DeltaTableError};
 use arrow_array::{
     Array, ArrayRef, Date32Array, FixedSizeListArray, LargeListArray, ListArray, MapArray,
     RecordBatch, StructArray, TimestampMicrosecondArray, TimestampMillisecondArray, cast::AsArray,
@@ -20,6 +19,9 @@ use parquet::{
     basic::{ConvertedType, LogicalType, TimeUnit as ParquetTimeUnit, Type as ParquetPhysicalType},
     file::metadata::{KeyValue, ParquetMetaData, ParquetMetaDataBuilder},
 };
+use serde::Deserialize;
+
+use crate::{DeltaResult, DeltaTableError};
 
 const SPARK_VERSION_KEY: &str = "org.apache.spark.version";
 const SPARK_LEGACY_DATETIME_KEY: &str = "org.apache.spark.legacyDateTime";
@@ -104,6 +106,7 @@ struct PhysicalLeaf {
 #[derive(Clone, Debug, Eq, PartialEq)]
 enum LegacyTimestampMode {
     Utc,
+    FixedOffset(i32),
     Zone(String),
 }
 
@@ -352,18 +355,21 @@ fn datetime_rebase_mode_with_policy(
             _ => {}
         }
     }
-    let timestamp_mode =
-        if !legacy_adjusted_timestamp_leaves.is_empty() || !legacy_int96_leaves.is_empty() {
-            let timezone = entry(SPARK_TIMEZONE_KEY)
-                .and_then(|entry| entry.value.as_deref())
-                .or(session_timezone)
-                // Spark uses the JVM default for old files without a footer zone. delta-rs has no
-                // JVM default, so its documented fallback is the DataFusion session zone, then UTC.
-                .unwrap_or("UTC");
-            Some(resolve_legacy_timestamp_mode(timezone))
-        } else {
-            None
-        };
+    let timestamp_mode = if !legacy_adjusted_timestamp_leaves.is_empty()
+        || !legacy_int96_leaves.is_empty()
+    {
+        let footer_timezone = entry(SPARK_TIMEZONE_KEY).and_then(|entry| entry.value.as_deref());
+        // Spark uses the JVM default for old files without a footer zone. delta-rs has no JVM
+        // default, so its documented fallback is the DataFusion session zone, then UTC. A
+        // session offset is already a resolved zone and must not inherit Java TimeZone's raw
+        // footer-string fallback to GMT.
+        Some(match footer_timezone {
+            Some(timezone) => resolve_footer_legacy_timestamp_mode(timezone),
+            None => resolve_session_legacy_timestamp_mode(session_timezone.unwrap_or("UTC")),
+        })
+    } else {
+        None
+    };
 
     if legacy_date_leaves.is_empty()
         && legacy_adjusted_timestamp_leaves.is_empty()
@@ -453,14 +459,152 @@ fn is_utc(timezone: &str) -> bool {
     )
 }
 
-fn resolve_legacy_timestamp_mode(timezone: &str) -> LegacyTimestampMode {
+fn resolve_footer_legacy_timestamp_mode(timezone: &str) -> LegacyTimestampMode {
+    resolve_legacy_timestamp_mode(timezone, false)
+}
+
+fn resolve_session_legacy_timestamp_mode(timezone: &str) -> LegacyTimestampMode {
+    resolve_legacy_timestamp_mode(timezone, true)
+}
+
+fn resolve_legacy_timestamp_mode(timezone: &str, session_timezone: bool) -> LegacyTimestampMode {
     let timezone = timezone.trim();
     if is_utc(timezone) {
         LegacyTimestampMode::Utc
+    } else if let Some(mode) = java_short_time_zone(timezone) {
+        mode
+    } else if session_timezone && let Some(offset) = parse_session_offset(timezone) {
+        LegacyTimestampMode::FixedOffset(offset)
+    } else if parse_spark_zone_offset(timezone).is_some() {
+        // Spark validates a bare offset through ZoneId, but ParquetWriteSupport stores the
+        // original session string and the legacy writer fallback passes that raw string to
+        // TimeZone.getTimeZone(String). Java treats non-GMT-prefixed custom IDs as GMT.
+        LegacyTimestampMode::Utc
+    } else if parse_utc_or_ut_offset(timezone).is_some() {
+        // ZoneId accepts UTC/UT-prefixed offsets, but TimeZone.getTimeZone(String) only parses
+        // custom IDs beginning with GMT (OpenJDK 17 TimeZone.java:577-583, 796-803). Spark passes
+        // the raw footer string to TimeZone, so UTC+5 and UT+5 fall back to GMT as well.
+        LegacyTimestampMode::Utc
+    } else if let Some(offset) = parse_fixed_offset(timezone) {
+        LegacyTimestampMode::FixedOffset(offset)
     } else {
         // Spark/Java region IDs are case-sensitive. Keep the exact trimmed spelling for lookup.
         LegacyTimestampMode::Zone(timezone.to_owned())
     }
+}
+
+fn java_short_time_zone(timezone: &str) -> Option<LegacyTimestampMode> {
+    // OpenJDK 17 ZoneInfoFile.java:219-245 installs these legacy aliases for TimeZone. With the
+    // default `sun.timezone.ids.oldmapping=false`, lines 269-280 keep EST/MST/HST as fixed offsets.
+    let zone = match timezone {
+        "ACT" => "Australia/Darwin",
+        "AET" => "Australia/Sydney",
+        "AGT" => "America/Argentina/Buenos_Aires",
+        "ART" => "Africa/Cairo",
+        "AST" => "America/Anchorage",
+        "BET" => "America/Sao_Paulo",
+        "BST" => "Asia/Dhaka",
+        "CAT" => "Africa/Harare",
+        "CNT" => "America/St_Johns",
+        "CST" => "America/Chicago",
+        "CTT" => "Asia/Shanghai",
+        "EAT" => "Africa/Addis_Ababa",
+        "ECT" => "Europe/Paris",
+        "IET" => "America/Indiana/Indianapolis",
+        "IST" => "Asia/Kolkata",
+        "JST" => "Asia/Tokyo",
+        "MIT" => "Pacific/Apia",
+        "NET" => "Asia/Yerevan",
+        "NST" => "Pacific/Auckland",
+        "PLT" => "Asia/Karachi",
+        "PNT" => "America/Phoenix",
+        "PRT" => "America/Puerto_Rico",
+        "PST" => "America/Los_Angeles",
+        "SST" => "Pacific/Guadalcanal",
+        "VST" => "Asia/Ho_Chi_Minh",
+        "EST" => return Some(LegacyTimestampMode::FixedOffset(-5 * 3_600)),
+        "MST" => return Some(LegacyTimestampMode::FixedOffset(-7 * 3_600)),
+        "HST" => return Some(LegacyTimestampMode::FixedOffset(-10 * 3_600)),
+        _ => return None,
+    };
+    Some(LegacyTimestampMode::Zone(zone.to_string()))
+}
+
+fn parse_fixed_offset(timezone: &str) -> Option<i32> {
+    let body = timezone.strip_prefix("GMT")?;
+    // Java also accepts the irregular `GMT+:30`. Deliberately leave that compatibility corner
+    // unsupported: Spark cannot produce it from a valid session ZoneId, and accepting it would
+    // complicate the otherwise strict custom-offset parser for no real Parquet writer case.
+    parse_offset_body(body)
+}
+
+fn parse_utc_or_ut_offset(timezone: &str) -> Option<i32> {
+    timezone
+        .strip_prefix("UTC")
+        .or_else(|| timezone.strip_prefix("UT"))
+        .and_then(parse_offset_body)
+}
+
+fn parse_offset_body(body: &str) -> Option<i32> {
+    let (sign, body) = match body.as_bytes().first() {
+        Some(b'+') => (1_i32, &body[1..]),
+        Some(b'-') => (-1_i32, &body[1..]),
+        _ => return None,
+    };
+    let (hours, minutes) = match body.split_once(':') {
+        Some((hours, minutes)) if minutes.len() == 2 => (hours, minutes),
+        None if body.len() <= 2 => (body, "0"),
+        None if body.len() <= 4 => body.split_at(body.len() - 2),
+        _ => return None,
+    };
+    if hours.is_empty()
+        || hours.len() > 2
+        || !hours.bytes().all(|byte| byte.is_ascii_digit())
+        || !minutes.bytes().all(|byte| byte.is_ascii_digit())
+    {
+        return None;
+    }
+    let hours = hours.parse::<i32>().ok()?;
+    let minutes = minutes.parse::<i32>().ok()?;
+    (hours <= 23 && minutes <= 59).then_some(sign * (hours * 3_600 + minutes * 60))
+}
+
+fn parse_session_offset(timezone: &str) -> Option<i32> {
+    parse_spark_zone_offset(timezone).or_else(|| parse_utc_or_ut_offset(timezone))
+}
+
+fn parse_spark_zone_offset(timezone: &str) -> Option<i32> {
+    let (sign, body) = match timezone.as_bytes().first() {
+        Some(b'+') => (1_i32, &timezone[1..]),
+        Some(b'-') => (-1_i32, &timezone[1..]),
+        _ => return None,
+    };
+    let parts = body.split(':').collect::<Vec<_>>();
+    if parts.is_empty() || parts.len() > 3 {
+        return None;
+    }
+    let valid_digits = |part: &str, allow_one: bool| {
+        ((!part.is_empty() && part.len() <= 2) && (allow_one || part.len() == 2))
+            && part.bytes().all(|byte| byte.is_ascii_digit())
+    };
+    if !valid_digits(parts[0], parts.len() > 1) {
+        return None;
+    }
+    if parts.iter().skip(1).any(|part| !valid_digits(part, true)) {
+        return None;
+    }
+    let hours = parts[0].parse::<u8>().ok();
+    let minutes = parts
+        .get(1)
+        .and_then(|part| part.parse::<u8>().ok())
+        .unwrap_or(0);
+    let seconds = parts
+        .get(2)
+        .and_then(|part| part.parse::<u8>().ok())
+        .unwrap_or(0);
+    let hours = hours?;
+    (hours <= 17 && minutes <= 59 && seconds <= 59 || hours == 18 && minutes == 0 && seconds == 0)
+        .then_some(sign * (i32::from(hours) * 3_600 + i32::from(minutes) * 60 + i32::from(seconds)))
 }
 
 #[cfg(test)]
@@ -561,6 +705,8 @@ fn collect_data_type_leaf_paths(data_type: &DataType, path: LeafPath, paths: &mu
 pub(crate) fn data_type_contains_rebaseable_datetime(data_type: &DataType) -> bool {
     match data_type {
         DataType::Date32 => true,
+        // Keep timezone-less timestamps: a physical Parquet DATE can be widened to Delta
+        // TIMESTAMP_NTZ, so the logical Arrow type alone cannot prove that this scan is native NTZ.
         DataType::Timestamp(_, _) => true,
         DataType::Struct(fields) => fields
             .iter()
@@ -637,30 +783,156 @@ fn rebase_timestamp_unit_checked(value: i64, units_per_day: i64) -> DeltaResult<
         })
 }
 
-enum ResolvedTimestampMode {
-    Utc,
+#[derive(Deserialize)]
+struct SparkMicrosRebaseRecord {
+    tz: String,
+    switches: Vec<i64>,
+    diffs: Vec<i64>,
 }
 
-fn resolve_timestamp_mode(mode: &LegacyTimestampMode) -> DeltaResult<ResolvedTimestampMode> {
-    match mode {
-        LegacyTimestampMode::Utc => Ok(ResolvedTimestampMode::Utc),
-        LegacyTimestampMode::Zone(zone) => Err(rebase_error(format!(
-            "Spark LEGACY timestamp rebase before 1900-01-01 requires the non-UTC zone table for '{zone}'"
-        ))),
+// Unmodified data from Apache Spark v4.0.0's `julian-gregorian-rebase-micros.json`, licensed
+// under Apache-2.0 (https://github.com/apache/spark/blob/v4.0.0/LICENSE). Whitespace is minified;
+// all 602 records are byte-for-byte value-equivalent to Spark's resource. The 204 KiB JSON is
+// embedded in the library binary. `rebase_micros_array` checks the pre-1900 threshold before this
+// parser is reachable, and the `OnceLock` ensures parsing happens at most once.
+const SPARK_MICROS_REBASE_JSON: &str = include_str!("julian-gregorian-rebase-micros.json");
+static SPARK_MICROS_REBASE_TABLES: OnceLock<
+    std::result::Result<HashMap<String, SparkMicrosRebaseRecord>, String>,
+> = OnceLock::new();
+
+fn spark_micros_rebase_tables() -> DeltaResult<&'static HashMap<String, SparkMicrosRebaseRecord>> {
+    SPARK_MICROS_REBASE_TABLES
+        .get_or_init(|| {
+            let records: Vec<SparkMicrosRebaseRecord> =
+                serde_json::from_str(SPARK_MICROS_REBASE_JSON).map_err(|err| err.to_string())?;
+            Ok(records
+                .into_iter()
+                .map(|record| (record.tz.clone(), record))
+                .collect())
+        })
+        .as_ref()
+        .map_err(|message| rebase_error(format!("invalid embedded Spark rebase table: {message}")))
+}
+
+enum ResolvedTimestampMode<'a> {
+    Utc,
+    FixedOffset(i32),
+    Zone {
+        record: &'a SparkMicrosRebaseRecord,
+        utc: &'a SparkMicrosRebaseRecord,
+    },
+}
+
+fn resolve_timestamp_mode(mode: &LegacyTimestampMode) -> DeltaResult<ResolvedTimestampMode<'_>> {
+    let LegacyTimestampMode::Zone(zone) = mode else {
+        return Ok(match mode {
+            LegacyTimestampMode::Utc => ResolvedTimestampMode::Utc,
+            LegacyTimestampMode::FixedOffset(offset) => ResolvedTimestampMode::FixedOffset(*offset),
+            LegacyTimestampMode::Zone(_) => unreachable!(),
+        });
+    };
+    let tables = spark_micros_rebase_tables()?;
+    let record = tables.get(zone).ok_or_else(|| {
+        // Do not emulate TimeZone's generic unknown-ID-to-GMT fallback. The file was written
+        // against its JVM's tzdb, and an ID absent from Spark's bundled table is undecidable:
+        // silently choosing GMT could return a wrong instant.
+        rebase_error(format!(
+            "Spark LEGACY timestamp time zone '{zone}' is absent from Spark's rebase table"
+        ))
+    })?;
+    validate_zone_record(zone, record)?;
+    let utc = tables
+        .get("UTC")
+        .ok_or_else(|| rebase_error("embedded Spark rebase table has no UTC entry"))?;
+    validate_zone_record("UTC", utc)?;
+    Ok(ResolvedTimestampMode::Zone { record, utc })
+}
+
+fn validate_zone_record(zone: &str, record: &SparkMicrosRebaseRecord) -> DeltaResult<()> {
+    if record.switches.len() != record.diffs.len()
+        || record.switches.is_empty()
+        || !record.switches.windows(2).all(|pair| pair[0] < pair[1])
+        || record.diffs.last() != Some(&0)
+    {
+        return Err(rebase_error(format!(
+            "Spark LEGACY timestamp table for '{zone}' is contradictory"
+        )));
     }
+    Ok(())
 }
 
 fn rebase_timestamp_resolved(
     value: i64,
-    mode: &ResolvedTimestampMode,
+    mode: &ResolvedTimestampMode<'_>,
     units_per_second: i64,
 ) -> DeltaResult<i64> {
+    let units_per_day = 86_400_i64
+        .checked_mul(units_per_second)
+        .ok_or_else(|| rebase_error("Spark timestamp unit overflow"))?;
     match mode {
         ResolvedTimestampMode::Utc if units_per_second == 1_000_000 => {
             Ok(rebase_julian_to_gregorian_micros(value))
         }
         ResolvedTimestampMode::Utc => rebase_julian_to_gregorian_millis(value),
+        ResolvedTimestampMode::FixedOffset(offset) => {
+            let offset = i64::from(*offset)
+                .checked_mul(units_per_second)
+                .ok_or_else(|| rebase_error("Spark fixed-offset overflow"))?;
+            value
+                .checked_add(offset)
+                .ok_or_else(|| rebase_error("Spark fixed-offset local-time overflow"))
+                .and_then(|local| rebase_timestamp_unit_checked(local, units_per_day))?
+                .checked_sub(offset)
+                .ok_or_else(|| rebase_error("Spark fixed-offset instant overflow"))
+        }
+        ResolvedTimestampMode::Zone { record, utc } => {
+            rebase_zone_timestamp(value, record, utc, units_per_second)
+        }
     }
+}
+
+fn rebase_zone_timestamp(
+    value: i64,
+    record: &SparkMicrosRebaseRecord,
+    utc: &SparkMicrosRebaseRecord,
+    units_per_second: i64,
+) -> DeltaResult<i64> {
+    let first_switch = record.switches[0]
+        .checked_mul(units_per_second)
+        .ok_or_else(|| rebase_error("Spark rebase switch overflow"))?;
+    let diff_seconds = if value < first_switch {
+        // Spark falls back to Calendar/ZoneId arithmetic before the first table switch. The first
+        // switch and diff encode the stable source and target offsets used in that BCE interval,
+        // so perform the same local-civil conversion directly. Applying a constant correction to
+        // UTC would be wrong around zone-local Julian day boundaries.
+        let source_offset_seconds = utc.switches[0] - record.switches[0];
+        let target_offset_seconds = source_offset_seconds - (record.diffs[0] - utc.diffs[0]);
+        let units_per_day = 86_400_i64
+            .checked_mul(units_per_second)
+            .ok_or_else(|| rebase_error("Spark timestamp unit overflow"))?;
+        let local = value
+            .checked_add(source_offset_seconds * units_per_second)
+            .ok_or_else(|| rebase_error("Spark LEGACY timestamp local-time overflow"))?;
+        let day = local.div_euclid(units_per_day);
+        let time = local.rem_euclid(units_per_day);
+        let rebased_local = rebase_julian_to_gregorian_days_wide(day)
+            .checked_mul(units_per_day)
+            .and_then(|value| value.checked_add(time))
+            .ok_or_else(|| rebase_error("Spark LEGACY timestamp rebase overflow"))?;
+        return rebased_local
+            .checked_sub(target_offset_seconds * units_per_second)
+            .ok_or_else(|| rebase_error("Spark LEGACY timestamp instant overflow"));
+    } else {
+        let index = record.switches.partition_point(|switch| {
+            switch
+                .checked_mul(units_per_second)
+                .is_some_and(|switch| switch <= value)
+        }) - 1;
+        record.diffs[index]
+    };
+    value
+        .checked_add(diff_seconds * units_per_second)
+        .ok_or_else(|| rebase_error("Spark LEGACY timestamp rebase overflow"))
 }
 
 fn julian_day_to_julian_date(julian_day: i64) -> (i64, i64, i64) {
@@ -923,10 +1195,14 @@ fn timestamp_needs_rebase(value: i64, mode: &LegacyTimestampMode, units_per_day:
         LegacyTimestampMode::Utc => {
             value.div_euclid(units_per_day) < i64::from(GREGORIAN_CUTOVER_DAY)
         }
-        LegacyTimestampMode::Zone(_) if units_per_day == MICROS_PER_DAY => {
+        LegacyTimestampMode::Zone(_) | LegacyTimestampMode::FixedOffset(_)
+            if units_per_day == MICROS_PER_DAY =>
+        {
             value < LAST_SWITCH_JULIAN_MICROS
         }
-        LegacyTimestampMode::Zone(_) => value < LAST_SWITCH_JULIAN_MILLIS,
+        LegacyTimestampMode::Zone(_) | LegacyTimestampMode::FixedOffset(_) => {
+            value < LAST_SWITCH_JULIAN_MILLIS
+        }
     }
 }
 
@@ -3158,6 +3434,33 @@ mod tests {
             }),
             "a missing footer zone falls back to the session zone"
         );
+        assert_eq!(
+            datetime_rebase_mode_from_parts(
+                &metadata_without_zone,
+                Some("+05:30"),
+                vec![leaf(&["ts"], PhysicalTemporalType::AdjustedTimestamp)],
+            )?
+            .expect("session offset must classify the timestamp")
+            .timestamp_mode,
+            Some(LegacyTimestampMode::FixedOffset(19_800)),
+            "a session offset is an already-resolved real offset"
+        );
+        let footer_offset = [
+            key(SPARK_VERSION_KEY, "4.2.0"),
+            key(SPARK_LEGACY_DATETIME_KEY, ""),
+            key(SPARK_TIMEZONE_KEY, "+05:30"),
+        ];
+        assert_eq!(
+            datetime_rebase_mode_from_parts(
+                &footer_offset,
+                Some("-03:00"),
+                vec![leaf(&["ts"], PhysicalTemporalType::AdjustedTimestamp)],
+            )?
+            .expect("footer offset must classify the timestamp")
+            .timestamp_mode,
+            Some(LegacyTimestampMode::Utc),
+            "the raw footer string follows TimeZone.getTimeZone and wins over the session"
+        );
         Ok(())
     }
 
@@ -3325,13 +3628,43 @@ mod tests {
             -12_220_156_800_000_001
         );
 
+        let non_utc = DateTimeRebaseSpec {
+            legacy_date_leaves: HashSet::new(),
+            legacy_adjusted_timestamp_leaves: HashSet::from([path(&["ts"])]),
+            legacy_int96_leaves: HashSet::new(),
+            timestamp_mode: Some(LegacyTimestampMode::Zone("America/Los_Angeles".to_string())),
+        };
+        let rebased_post_cutover = rebase_array(&post_cutover, &non_utc, &path(&["ts"]))?;
+        let rebased_post_cutover =
+            rebased_post_cutover.as_primitive::<arrow_array::types::TimestampMicrosecondType>();
+        assert_eq!(rebased_post_cutover.value(0), -12_220_157_222_000_000);
+        assert_eq!(rebased_post_cutover.value(1), 0);
+        let la_1700: ArrayRef = Arc::new(
+            TimestampMicrosecondArray::from(vec![Some(-8_520_336_000_000_000)])
+                .with_timezone("UTC"),
+        );
+        assert_eq!(
+            rebase_array(&la_1700, &non_utc, &path(&["ts"]))?
+                .as_primitive::<arrow_array::types::TimestampMicrosecondType>()
+                .value(0),
+            -8_520_336_422_000_000
+        );
+        let la_1900: ArrayRef = Arc::new(
+            TimestampMicrosecondArray::from(vec![Some(LAST_SWITCH_JULIAN_MICROS)])
+                .with_timezone("UTC"),
+        );
+        assert_eq!(
+            rebase_array(&la_1900, &non_utc, &path(&["ts"]))?.to_data(),
+            la_1900.to_data()
+        );
+
         let etc_utc = DateTimeRebaseSpec {
             timestamp_mode: Some(if is_utc("Etc/UTC") {
                 LegacyTimestampMode::Utc
             } else {
                 LegacyTimestampMode::Zone("Etc/UTC".into())
             }),
-            ..spec
+            ..non_utc.clone()
         };
         assert_eq!(
             rebase_array(&pre_cutover, &etc_utc, &path(&["ts"]))?
@@ -3344,32 +3677,101 @@ mod tests {
 
     #[test]
     fn non_utc_modes_rebase_or_error_only_when_needed() -> DeltaResult<()> {
-        let spec = DateTimeRebaseSpec {
-            legacy_date_leaves: HashSet::new(),
-            legacy_adjusted_timestamp_leaves: HashSet::from([path(&["ts"])]),
-            legacy_int96_leaves: HashSet::new(),
-            timestamp_mode: Some(LegacyTimestampMode::Zone("America/Los_Angeles".into())),
+        let key = |key: &str, value: &str| KeyValue::new(key.into(), Some(value.into()));
+        let metadata = [
+            key(SPARK_VERSION_KEY, "4.2.0"),
+            key(SPARK_LEGACY_DATETIME_KEY, ""),
+            key(SPARK_TIMEZONE_KEY, "  GMT+5:30  "),
+        ];
+        let spec = datetime_rebase_mode_from_parts(
+            &metadata,
+            None,
+            vec![leaf(&["ts"], PhysicalTemporalType::AdjustedTimestamp)],
+        )?
+        .expect("fixed-offset LEGACY timestamp must be classified");
+        assert_eq!(
+            spec.timestamp_mode,
+            Some(LegacyTimestampMode::FixedOffset(19_800))
+        );
+        assert_eq!(
+            resolve_footer_legacy_timestamp_mode("+05:30"),
+            LegacyTimestampMode::Utc,
+            "Spark's raw TimeZone.getTimeZone(String) fallback treats bare offsets as GMT"
+        );
+        assert_eq!(
+            resolve_footer_legacy_timestamp_mode("GMT+0530"),
+            LegacyTimestampMode::FixedOffset(19_800)
+        );
+
+        let raw = -62_135_769_600_000_000;
+        let offset = 19_800_i64 * 1_000_000;
+        let array: ArrayRef =
+            Arc::new(TimestampMicrosecondArray::from(vec![Some(raw)]).with_timezone("UTC"));
+        let expected = rebase_julian_to_gregorian_micros(raw + offset) - offset;
+        assert_eq!(
+            rebase_array(&array, &spec, &path(&["ts"]))?
+                .as_primitive::<arrow_array::types::TimestampMicrosecondType>()
+                .value(0),
+            expected
+        );
+
+        let unknown = DateTimeRebaseSpec {
+            timestamp_mode: Some(LegacyTimestampMode::Zone("america/los_angeles".into())),
+            ..spec
         };
         let post_1900: ArrayRef = Arc::new(
             TimestampMicrosecondArray::from(vec![Some(LAST_SWITCH_JULIAN_MICROS), Some(0)])
                 .with_timezone("UTC"),
         );
         assert_eq!(
-            rebase_array(&post_1900, &spec, &path(&["ts"]))?.to_data(),
+            rebase_array(&post_1900, &unknown, &path(&["ts"]))?.to_data(),
             post_1900.to_data(),
-            "a non-UTC file must not error when no value needs rebasing"
+            "an undecidable zone must not error when no value needs rebasing"
         );
-        let pre_1900: ArrayRef = Arc::new(
-            TimestampMicrosecondArray::from(vec![Some(LAST_SWITCH_JULIAN_MICROS - 1)])
-                .with_timezone("UTC"),
-        );
-        let error = rebase_array(&pre_1900, &spec, &path(&["ts"]))
-            .expect_err("the zone table arrives in the next stacked patch");
+        let error = rebase_array(&array, &unknown, &path(&["ts"]))
+            .expect_err("case-mismatched region IDs must remain unknown");
         assert!(
             error
                 .to_string()
-                .contains("requires the non-UTC zone table")
+                .contains("absent from Spark's rebase table")
         );
         Ok(())
+    }
+
+    #[test]
+    fn java_short_ids_and_prefixed_offsets_follow_time_zone_defaults() {
+        for (short, zone) in [
+            ("PST", "America/Los_Angeles"),
+            ("IST", "Asia/Kolkata"),
+            ("JST", "Asia/Tokyo"),
+        ] {
+            assert_eq!(
+                resolve_footer_legacy_timestamp_mode(short),
+                LegacyTimestampMode::Zone(zone.to_string())
+            );
+        }
+        assert_eq!(
+            resolve_footer_legacy_timestamp_mode("EST"),
+            LegacyTimestampMode::FixedOffset(-5 * 3_600)
+        );
+        assert_eq!(
+            resolve_footer_legacy_timestamp_mode("MST"),
+            LegacyTimestampMode::FixedOffset(-7 * 3_600)
+        );
+        assert_eq!(
+            resolve_footer_legacy_timestamp_mode("HST"),
+            LegacyTimestampMode::FixedOffset(-10 * 3_600)
+        );
+        for timezone in ["UTC+5", "UTC-05:30", "UT+5", "UT-05:30"] {
+            assert_eq!(
+                resolve_footer_legacy_timestamp_mode(timezone),
+                LegacyTimestampMode::Utc,
+                "raw TimeZone footer ID {timezone} must fall back to GMT"
+            );
+        }
+        assert_eq!(
+            resolve_session_legacy_timestamp_mode("UTC+5"),
+            LegacyTimestampMode::FixedOffset(5 * 3_600)
+        );
     }
 }
