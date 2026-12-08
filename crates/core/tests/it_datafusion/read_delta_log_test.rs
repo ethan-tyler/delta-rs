@@ -1,11 +1,14 @@
+use delta_kernel::arrow::array::{StringArray, StringViewArray};
 use delta_kernel::engine::arrow_data::ArrowEngineData;
 use delta_kernel::schema::{DataType, SchemaRef, StructField, StructType};
 use delta_kernel::{Engine, FileDataReadResultIterator, FileMeta};
 use deltalake_core::delta_datafusion::engine::DataFusionEngine;
+use deltalake_core::kernel::Snapshot;
 use deltalake_core::logstore::object_store::{
     Error as ObjectStoreError, GetResult, Result as ObjectStoreResult,
 };
 use deltalake_core::{DeltaResult, DeltaTableBuilder, DeltaTableError};
+use futures::TryStreamExt;
 use object_store::path::Path as StorePath;
 use object_store::{
     CopyOptions, GetOptions, MultipartUpload, ObjectStore, ObjectStoreExt as _,
@@ -69,6 +72,19 @@ impl InstrumentedStore {
             inner: Arc::new(LocalFileSystem::new()),
             recorded_gets: Some(Mutex::new(Vec::new())),
             delay_gets: false,
+            request_counts: Mutex::new(HashMap::new()),
+            bytes_fetched: AtomicU64::new(0),
+            in_flight: AtomicUsize::new(0),
+            max_in_flight: AtomicUsize::new(0),
+            fail_path: None,
+        }
+    }
+
+    fn new_delayed_recording() -> Self {
+        Self {
+            inner: Arc::new(LocalFileSystem::new()),
+            recorded_gets: Some(Mutex::new(Vec::new())),
+            delay_gets: true,
             request_counts: Mutex::new(HashMap::new()),
             bytes_fetched: AtomicU64::new(0),
             in_flight: AtomicUsize::new(0),
@@ -526,6 +542,80 @@ async fn datafusion_log_reads_are_bounded_concurrent_and_ordered() {
         store.bytes_fetched()
     );
     assert!(store.max_in_flight() > 1, "reads were serial");
+    assert!(store.max_in_flight() <= 16, "reads exceeded the bound");
+
+    assert_datafusion_snapshot_matches_default().await;
+}
+
+async fn assert_datafusion_snapshot_matches_default() {
+    let tmp_dir = tempfile::tempdir().unwrap();
+    let path = tmp_dir.path().to_path_buf();
+    let mut table = fs_common::create_table(&path.to_string_lossy(), None).await;
+    for _ in 0..8 {
+        fs_common::commit_add(&mut table, &fs_common::add(3 * 60 * 1000)).await;
+    }
+
+    let location = Url::from_directory_path(&path).unwrap();
+    let expected = DeltaTableBuilder::from_url(location.clone())
+        .unwrap()
+        .load()
+        .await
+        .unwrap();
+    let log_store = DeltaTableBuilder::from_url(location.clone())
+        .unwrap()
+        .build_storage()
+        .unwrap();
+
+    let store = Arc::new(InstrumentedStore::new_delayed_recording());
+    let session = datafusion::prelude::SessionContext::new();
+    session
+        .runtime_env()
+        .register_object_store(&location, store.clone());
+    let engine = DataFusionEngine::new_from_session(&session.state());
+    let actual = Snapshot::try_new_with_engine(engine, location, None)
+        .await
+        .unwrap();
+
+    assert_eq!(actual.version(), expected.version().unwrap());
+    assert_eq!(actual.protocol(), expected.snapshot().unwrap().protocol());
+    assert_eq!(actual.metadata(), expected.snapshot().unwrap().metadata());
+
+    let batches = actual
+        .files(log_store.as_ref(), None)
+        .try_collect::<Vec<_>>()
+        .await
+        .unwrap();
+    let mut actual_files = Vec::new();
+    for batch in batches {
+        let paths = batch.column_by_name("path").unwrap();
+        if let Some(paths) = paths.as_any().downcast_ref::<StringArray>() {
+            actual_files.extend(
+                paths
+                    .iter()
+                    .flatten()
+                    .map(|path| log_store.to_uri(&StorePath::from(path))),
+            );
+        } else if let Some(paths) = paths.as_any().downcast_ref::<StringViewArray>() {
+            actual_files.extend(
+                paths
+                    .iter()
+                    .flatten()
+                    .map(|path| log_store.to_uri(&StorePath::from(path))),
+            );
+        } else {
+            panic!("unexpected path array type: {:?}", paths.data_type());
+        }
+    }
+    let mut expected_files = expected.get_file_uris().unwrap().collect::<Vec<_>>();
+    actual_files.sort();
+    expected_files.sort();
+    assert_eq!(actual_files, expected_files);
+    println!(
+        "snapshot log counters: max_in_flight={}, bytes={}",
+        store.max_in_flight(),
+        store.bytes_fetched()
+    );
+    assert!(store.max_in_flight() > 1, "snapshot log reads were serial");
     assert!(store.max_in_flight() <= 16, "reads exceeded the bound");
 }
 
