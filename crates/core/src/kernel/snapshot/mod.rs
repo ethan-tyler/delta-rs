@@ -1379,6 +1379,7 @@ impl EagerSnapshot {
     /// Direct [`Snapshot`] construction remains lazy, while this constructor and
     /// [`resolve_snapshot`] require materialized files, including for metadata-only callers.
     /// See [issue 4584](https://github.com/delta-io/delta-rs/issues/4584) for the ongoing migration.
+    #[cfg_attr(not(any(test, feature = "datafusion")), allow(dead_code))]
     pub(crate) async fn try_new_with_snapshot(
         log_store: &dyn LogStore,
         snapshot: Arc<Snapshot>,
