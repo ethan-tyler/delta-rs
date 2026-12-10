@@ -331,6 +331,32 @@ fn spark_footer_rebase_policy(
     })
 }
 
+/// Physical DATE and adjusted INT64 TIMESTAMP leaves whose footer bounds use Spark's legacy
+/// calendar. No Arrow schema conversion or timezone resolution is needed to omit these bounds.
+pub(crate) fn legacy_datetime_stats_paths(metadata: &ParquetMetaData) -> HashSet<Vec<String>> {
+    if !metadata
+        .file_metadata()
+        .key_value_metadata()
+        .and_then(|entries| footer_rebase_policy(entries))
+        .is_some_and(|policy| policy.legacy_datetime)
+    {
+        return HashSet::new();
+    }
+    metadata
+        .file_metadata()
+        .schema_descr()
+        .columns()
+        .iter()
+        .filter(|column| {
+            matches!(
+                physical_temporal_type(column),
+                Some(PhysicalTemporalType::Date | PhysicalTemporalType::AdjustedTimestamp)
+            )
+        })
+        .map(|column| column.path().parts().to_vec())
+        .collect()
+}
+
 fn datetime_rebase_mode_with_policy(
     key_values: &[KeyValue],
     policy: FooterRebasePolicy,

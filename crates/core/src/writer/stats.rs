@@ -22,6 +22,7 @@ use parquet::{
 use tracing::warn;
 
 use super::*;
+use crate::datafile::rebase::legacy_datetime_stats_paths;
 use crate::kernel::arrow::engine_ext::should_include_column;
 use crate::kernel::{Add, scalars::ScalarExt};
 use crate::protocol::{ColumnValueStat, Stats};
@@ -75,12 +76,8 @@ pub(crate) fn create_add(
     })
 }
 
-// As opposed to `stats_from_file_metadata` which operates on `parquet::format::FileMetaData`,
-// this function produces the stats by reading the metadata from already written out files.
-//
-// Note that the file metadata used here is actually `parquet::file::metadata::FileMetaData`
-// which is a thrift decoding of the `parquet::format::FileMetaData` which is typically obtained
-// when flushing the write.
+/// Collect statistics from foreign Parquet files without interpreting Spark LEGACY temporal
+/// footer bounds as logical Delta values. Native writes use `stats_from_file_metadata` instead.
 pub(crate) fn stats_from_parquet_metadata(
     partition_values: &IndexMap<String, Scalar>,
     parquet_metadata: &ParquetMetaData,
@@ -98,6 +95,7 @@ pub(crate) fn stats_from_parquet_metadata(
         num_rows,
         num_indexed_cols,
         stats_columns,
+        &legacy_datetime_stats_paths(parquet_metadata),
     )
 }
 
@@ -118,6 +116,7 @@ fn stats_from_file_metadata(
         file_metadata.file_metadata().num_rows(),
         num_indexed_cols,
         stats_columns,
+        &HashSet::new(),
     )
 }
 
@@ -128,6 +127,7 @@ fn stats_from_metadata(
     num_rows: i64,
     num_indexed_cols: DataSkippingNumIndexedCols,
     stats_columns: &Option<Vec<impl AsRef<str>>>,
+    omitted_bounds: &HashSet<Vec<String>>,
 ) -> Result<Stats, DeltaWriterError> {
     let mut min_values: HashMap<String, ColumnValueStat> = HashMap::new();
     let mut max_values: HashMap<String, ColumnValueStat> = HashMap::new();
@@ -212,6 +212,7 @@ fn stats_from_metadata(
             continue;
         }
 
+        let omit_bounds = omitted_bounds.contains(column_path_parts);
         let maybe_stats: Option<AggregatedStats> = row_group_metadata
             .iter()
             .flat_map(|g| {
@@ -226,6 +227,13 @@ fn stats_from_metadata(
                         );
                         None
                     } else {
+                        if omit_bounds {
+                            return Some(AggregatedStats {
+                                min: None,
+                                max: None,
+                                null_count: s.null_count_opt().unwrap_or_default(),
+                            });
+                        }
                         let logical_type = column_descr
                             .logical_type_ref()
                             .or(converted_to_logical_type(column_descr.converted_type()));
@@ -239,6 +247,17 @@ fn stats_from_metadata(
             });
 
         if let Some(stats) = maybe_stats {
+            if omit_bounds {
+                // Keep null counts independently: omitted bounds must not create empty structs.
+                if column_descr.max_rep_level() == 0 {
+                    apply_null_count_for_column(
+                        column_path_parts,
+                        stats.null_count as i64,
+                        &mut null_count,
+                    )?;
+                }
+                continue;
+            }
             apply_min_max_for_column(
                 stats,
                 column_descr.clone(),
@@ -607,6 +626,32 @@ impl AddAssign for AggregatedStats {
         };
 
         self.null_count += rhs.null_count;
+    }
+}
+
+fn apply_null_count_for_column(
+    path: &[String],
+    count: i64,
+    null_counts: &mut HashMap<String, ColumnCountStat>,
+) -> Result<(), DeltaWriterError> {
+    let Some((name, remaining)) = path.split_first() else {
+        return Err(DeltaTableError::generic("Parquet statistic has an empty column path").into());
+    };
+    if remaining.is_empty() {
+        null_counts.insert(name.clone(), ColumnCountStat::Value(count));
+        return Ok(());
+    }
+    match null_counts
+        .entry(name.clone())
+        .or_insert_with(|| ColumnCountStat::Column(HashMap::new()))
+    {
+        ColumnCountStat::Column(children) => {
+            apply_null_count_for_column(remaining, count, children)
+        }
+        ColumnCountStat::Value(_) => Err(DeltaTableError::generic(format!(
+            "Conflicting Parquet statistics paths at {name}"
+        ))
+        .into()),
     }
 }
 

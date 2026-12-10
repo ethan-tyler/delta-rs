@@ -525,6 +525,9 @@ impl std::future::IntoFuture for ConvertToDeltaBuilder {
 }
 
 #[cfg(test)]
+mod temporal_stats_tests;
+
+#[cfg(test)]
 mod tests {
     use std::fs;
 

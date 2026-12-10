@@ -1553,19 +1553,7 @@ mod tests {
         })
     }
 
-    fn write_arrow_test_parquet(
-        batch: &RecordBatch,
-        metadata: Vec<KeyValue>,
-    ) -> TestResult<Vec<u8>> {
-        let properties = WriterProperties::builder()
-            .set_key_value_metadata(Some(metadata))
-            .build();
-        let mut buffer = Vec::new();
-        let mut writer = ArrowWriter::try_new(&mut buffer, batch.schema(), Some(properties))?;
-        writer.write(batch)?;
-        writer.close()?;
-        Ok(buffer)
-    }
+    use crate::test_utils::write_arrow_test_parquet;
 
     async fn create_provider_fixture_table(
         columns: Vec<crate::kernel::StructField>,

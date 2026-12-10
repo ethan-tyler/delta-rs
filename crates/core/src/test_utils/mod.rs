@@ -42,6 +42,22 @@ use futures::TryStreamExt;
 pub type TestResult<T = ()> = Result<T, Box<dyn std::error::Error + 'static>>;
 
 #[cfg(test)]
+pub(crate) fn write_arrow_test_parquet(
+    batch: &arrow_array::RecordBatch,
+    metadata: Vec<parquet::file::metadata::KeyValue>,
+) -> TestResult<Vec<u8>> {
+    let properties = parquet::file::properties::WriterProperties::builder()
+        .set_key_value_metadata(Some(metadata))
+        .build();
+    let mut buffer = Vec::new();
+    let mut writer =
+        parquet::arrow::ArrowWriter::try_new(&mut buffer, batch.schema(), Some(properties))?;
+    writer.write(batch)?;
+    writer.close()?;
+    Ok(buffer)
+}
+
+#[cfg(test)]
 pub(crate) fn open_fs_path(path: &str) -> DeltaTable {
     let url =
         url::Url::from_directory_path(std::path::Path::new(path).canonicalize().unwrap()).unwrap();
