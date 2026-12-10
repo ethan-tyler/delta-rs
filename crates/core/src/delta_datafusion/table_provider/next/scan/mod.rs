@@ -33,8 +33,7 @@ use datafusion::{
         config::TableParquetOptions, internal_datafusion_err, plan_err, stats::Precision,
     },
     datasource::physical_plan::{
-        ParquetFileReaderFactory, ParquetSource,
-        parquet::{CachedParquetFileReaderFactory, metadata::DFParquetMetadata},
+        ParquetFileReaderFactory, ParquetSource, parquet::metadata::DFParquetMetadata,
         wrap_partition_type_in_dict, wrap_partition_value_in_dict,
     },
     error::DataFusionError,
@@ -84,6 +83,7 @@ pub(crate) use self::plan::{KernelScanPlan, ProjectedScanContract, supports_filt
 use self::replay::{ScanFileContext, ScanFileStream};
 pub(crate) use self::runtime_filter::RuntimeFileFilter;
 use self::runtime_filter::RuntimeScanFilePruner;
+use self::tail_reader::TailRetainingReaderFactory;
 use super::{FileSelection, ResolvedFileSelection};
 use crate::{
     DeltaResult, DeltaTableError,
@@ -104,6 +104,7 @@ mod exec_meta;
 mod plan;
 mod replay;
 mod runtime_filter;
+mod tail_reader;
 
 type ScanMetadataStream = Pin<Box<dyn Stream<Item = Result<ScanMetadata, DeltaTableError>> + Send>>;
 type PublicFileIdMap = HashMap<String, String>;
@@ -1126,7 +1127,11 @@ async fn get_read_plan(
 
         // Rebase classification is attached to the reader's normal metadata load. Files skipped
         // by the runtime filter never create a reader and therefore never read a footer for it.
-        let cached_reader = Arc::new(CachedParquetFileReaderFactory::new(
+        //
+        // The footer-tail cache is part of this innermost reader, which the rebase-aware
+        // factory below wraps. Bytes served from the cache are therefore still requested through
+        // `RebaseAwareAsyncFileReader`, so its coverage check sees every data read.
+        let cached_reader = Arc::new(TailRetainingReaderFactory::new(
             Arc::clone(&store),
             Arc::clone(&metadata_cache),
         ));
@@ -5129,6 +5134,223 @@ mod tests {
                 }
             }
         }
+        Ok(())
+    }
+
+    /// A fixture with one LEGACY and one CORRECTED file, read through a session whose object
+    /// store counts every GET. The files are far below the default metadata size hint, so the
+    /// footer tail covers each file completely: every data byte is served by the footer-tail
+    /// cache of the reader, not by the store.
+    async fn tail_cached_legacy_session() -> TestResult<(
+        SparkLegacyRebaseFixture,
+        Arc<SessionContext>,
+        Arc<crate::test_utils::object_store::RequestCounters>,
+    )> {
+        tail_cached_legacy_session_with(&partitions_overrides(1)).await
+    }
+
+    async fn tail_cached_legacy_session_with(
+        overrides: &std::collections::HashMap<String, String>,
+    ) -> TestResult<(
+        SparkLegacyRebaseFixture,
+        Arc<SessionContext>,
+        Arc<crate::test_utils::object_store::RequestCounters>,
+    )> {
+        let fixture = legacy_dates_fixture(vec![
+            DatesFile {
+                path: "legacy.parquet",
+                days: vec![RAW_DAY, 0],
+                micros: vec![
+                    i64::from(RAW_DAY) * MICROS_PER_DAY + time_of_day(0),
+                    time_of_day(1),
+                ],
+                legacy: true,
+                stats: None,
+            },
+            DatesFile {
+                path: "corrected.parquet",
+                days: vec![CORRECTED_DAY],
+                micros: vec![i64::from(CORRECTED_DAY) * MICROS_PER_DAY + time_of_day(2)],
+                legacy: false,
+                stats: None,
+            },
+        ])
+        .await?;
+        let counting = crate::test_utils::object_store::CountingObjectStore::new(
+            Arc::clone(&fixture.store),
+            std::time::Duration::ZERO,
+        );
+        let counters = counting.counters();
+        let session = fixture.session(overrides)?;
+        session
+            .runtime_env()
+            .register_object_store(&fixture.store_url, Arc::new(counting));
+        Ok((fixture, session, counters))
+    }
+
+    fn gets_of(counters: &crate::test_utils::object_store::RequestCounters, file: &str) -> usize {
+        counters
+            .parquet_requests()
+            .iter()
+            .filter(|(path, _)| path.ends_with(file))
+            .count()
+    }
+
+    /// LEGACY values are converted exactly once when the bytes of the file come from the
+    /// footer-tail cache. Each file is fetched with a single GET, and the values, including the
+    /// ones a filter selects, are the corrected ones.
+    #[tokio::test]
+    async fn test_spark_legacy_dates_are_rebased_through_the_tail_reader() -> TestResult {
+        let (_fixture, session, counters) = tail_cached_legacy_session().await?;
+
+        counters.reset();
+        let rows = sql_rows(
+            &session,
+            "SELECT CAST(d AS STRING), CAST(ts AS STRING) FROM legacy_rebase ORDER BY 1, 2",
+        )
+        .await?;
+        assert_eq!(
+            rows,
+            vec![
+                vec!["1000-03-01".to_string(), "1000-03-01T01:02:03.123Z".into()],
+                vec!["1000-03-01".to_string(), "1000-03-01T01:02:03.125Z".into()],
+                vec!["1970-01-01".to_string(), "1970-01-01T01:02:03.124Z".into()],
+            ],
+            "the LEGACY file must be converted once and the CORRECTED file left alone"
+        );
+        for file in ["legacy.parquet", "corrected.parquet"] {
+            assert_eq!(
+                gets_of(&counters, file),
+                1,
+                "{file} must be fetched by one GET: {:?}",
+                counters.parquet_requests()
+            );
+        }
+
+        // Raw statistics would prune or keep the wrong rows; the converted ones do not.
+        for (sql, expected) in [
+            (
+                "SELECT count(*) FROM legacy_rebase WHERE d = DATE '1000-03-01'",
+                "2",
+            ),
+            (
+                "SELECT count(*) FROM legacy_rebase WHERE d = DATE '1000-03-06'",
+                "0",
+            ),
+            (
+                "SELECT count(*) FROM legacy_rebase WHERE d < DATE '1000-03-02'",
+                "2",
+            ),
+        ] {
+            counters.reset();
+            let rows = sql_rows(&session, sql).await?;
+            assert_eq!(rows, vec![vec![expected.to_string()]], "{sql}");
+            assert_eq!(gets_of(&counters, "legacy.parquet"), 1, "{sql}");
+        }
+        Ok(())
+    }
+
+    /// The fault-injection tests keep failing loudly when the bytes would be served from the
+    /// footer-tail cache. The cache sits below the rebase-aware reader, so a LEGACY file whose
+    /// conversion was never claimed is refused its data bytes before the cache is consulted, and
+    /// a scan without its guard cannot open the file at all.
+    ///
+    /// The reader's own probe counts every byte it hands out for an unclaimed LEGACY file
+    /// (`PENDING_BYTES_SERVED`), whatever layer below it produced them. It stays zero in every
+    /// case, and the `Bypass` case shows the refusals (`PENDING_READS_REFUSED`) that keep it so.
+    /// Each case runs twice: with the defaults, and with the page index enabled and a predicate
+    /// that makes the scan read it.
+    #[tokio::test]
+    async fn test_spark_legacy_faults_still_fail_loudly_with_the_tail_reader() -> TestResult {
+        use crate::datafile::rebase::{
+            AdapterFault, PENDING_BYTES_SERVED, PENDING_READS_REFUSED, inject_adapter_fault,
+        };
+        use std::sync::atomic::Ordering::SeqCst;
+
+        let mut page_index = partitions_overrides(1);
+        page_index.extend([
+            (
+                "datafusion.execution.parquet.enable_page_index".to_string(),
+                "true".to_string(),
+            ),
+            (
+                "datafusion.execution.parquet.pruning".to_string(),
+                "true".to_string(),
+            ),
+        ]);
+        let mut refused_by_bypass = 0;
+        for (overrides, sql) in [
+            (
+                partitions_overrides(1),
+                "SELECT CAST(d AS STRING) FROM legacy_rebase",
+            ),
+            (
+                page_index,
+                "SELECT CAST(d AS STRING) FROM legacy_rebase WHERE d > DATE '0001-01-01'",
+            ),
+        ] {
+            let (_fixture, session, counters) = tail_cached_legacy_session_with(&overrides).await?;
+            let plan = session.sql(sql).await?.create_physical_plan().await?;
+            let healthy = collect(rerun(&plan)?, session.task_ctx()).await?;
+            assert_eq!(healthy.iter().map(RecordBatch::num_rows).sum::<usize>(), 3);
+            assert_eq!(PENDING_BYTES_SERVED.load(SeqCst), 0, "healthy run: {sql}");
+
+            for (fault, message) in [
+                (AdapterFault::DropKey, "lost the internal rebase file key"),
+                (AdapterFault::UnknownKey, "has no classified file"),
+                (AdapterFault::Bypass, "without calendar rebasing"),
+            ] {
+                counters.reset();
+                let refused_before = PENDING_READS_REFUSED.load(SeqCst);
+                let faulty = inject_adapter_fault(rerun(&plan)?, fault)?;
+                let err = collect(faulty, session.task_ctx())
+                    .await
+                    .expect_err(&format!("{fault:?} must not return raw values"))
+                    .to_string();
+                assert!(err.contains(message), "{fault:?}: {sql}: {err}");
+                assert_eq!(
+                    PENDING_BYTES_SERVED.load(SeqCst),
+                    0,
+                    "{fault:?}: {sql}: bytes of an unclaimed LEGACY file were handed out"
+                );
+                if matches!(fault, AdapterFault::Bypass) {
+                    refused_by_bypass += PENDING_READS_REFUSED.load(SeqCst) - refused_before;
+                }
+                // At most the footer tail was fetched, never a second read of the file.
+                assert!(
+                    gets_of(&counters, "legacy.parquet") <= 1,
+                    "{fault:?}: {sql}: {:?}",
+                    counters.parquet_requests()
+                );
+            }
+
+            // The stripped guard.
+            counters.reset();
+            let stripped = rerun(&plan)?
+                .transform_up(|node| {
+                    Ok(match node.downcast_ref::<rebase::RebaseCoverageExec>() {
+                        Some(guard) => datafusion::common::tree_node::Transformed::yes(Arc::clone(
+                            guard.input(),
+                        )),
+                        None => datafusion::common::tree_node::Transformed::no(node),
+                    })
+                })?
+                .data;
+            let err = collect(rerun(&stripped)?, session.task_ctx())
+                .await
+                .expect_err("a LEGACY file must not be read without coverage")
+                .to_string();
+            assert!(err.contains("outside of a coverage scope"), "{sql}: {err}");
+            assert_eq!(
+                PENDING_BYTES_SERVED.load(SeqCst),
+                0,
+                "stripped guard: {sql}"
+            );
+        }
+        assert!(
+            refused_by_bypass > 0,
+            "the reader must have refused data reads of the unclaimed file"
+        );
         Ok(())
     }
 

@@ -1440,7 +1440,16 @@ mod tests {
         let provider = DeltaScanNext::new(table.snapshot().unwrap().snapshot().clone(), config)
             .unwrap()
             .with_log_store(log_store.clone());
-        let ctx = SessionContext::new();
+        // Keep the footer prefetch far below the size of the file. A prefetch that spans the whole
+        // file is retained by the reader and serves the column chunks, so the store would no
+        // longer see which chunks were selected.
+        let mut session_config = datafusion::prelude::SessionConfig::new();
+        session_config
+            .options_mut()
+            .execution
+            .parquet
+            .metadata_size_hint = Some(64);
+        let ctx = SessionContext::new_with_config(session_config);
         ctx.register_table("test", Arc::new(provider)).unwrap();
         let state = ctx.state();
 

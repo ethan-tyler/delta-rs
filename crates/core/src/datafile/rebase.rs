@@ -1519,6 +1519,17 @@ mod datafusion_layer {
     #[cfg(test)]
     pub(crate) static TRACKED_OPENS: AtomicUsize = AtomicUsize::new(0);
 
+    /// Test probe: bytes that a rebase-aware reader handed out for a LEGACY file whose conversion
+    /// nobody had claimed yet. The reader refuses such reads, so this stays zero. It is counted
+    /// where the bytes leave the reader, so bytes that an inner layer (for example a footer-tail
+    /// cache) answered from memory are counted as well.
+    #[cfg(test)]
+    pub(crate) static PENDING_BYTES_SERVED: AtomicUsize = AtomicUsize::new(0);
+
+    /// Test probe: data reads that a rebase-aware reader refused because the file was unclaimed.
+    #[cfg(test)]
+    pub(crate) static PENDING_READS_REFUSED: AtomicUsize = AtomicUsize::new(0);
+
     /// A stream whose files' tokens are tracked, and that checks them at its natural end.
     ///
     /// What counts as a violation: the stream is exhausted (it returned its last batch and then
@@ -2306,13 +2317,63 @@ mod datafusion_layer {
         /// before it reads any data, so an unclaimed file here means that the adapter never ran
         /// or did not find this file.
         fn ensure_claimed(&self) -> parquet::errors::Result<()> {
-            match &self.coverage {
+            let claimed = match &self.coverage {
                 Some(coverage) if coverage.claim == RebaseClaim::Adapter => coverage
                     .ensure_claimed()
                     .map_err(|err| ParquetError::General(err.to_string())),
                 _ => Ok(()),
+            };
+            #[cfg(test)]
+            if claimed.is_err() {
+                PENDING_READS_REFUSED.fetch_add(1, Ordering::Relaxed);
             }
+            claimed
         }
+
+        /// Whether this is a LEGACY file whose conversion is still unclaimed, which is the state
+        /// in which `ensure_claimed` refuses data reads. Only tests look at it.
+        #[cfg(test)]
+        fn is_pending_legacy(&self) -> bool {
+            matches!(
+                &self.coverage,
+                Some(coverage) if coverage.claim == RebaseClaim::Adapter
+                    && coverage.spec.is_some()
+                    && coverage.state() == CoverageState::Pending
+            )
+        }
+
+        #[cfg(not(test))]
+        fn is_pending_legacy(&self) -> bool {
+            false
+        }
+    }
+
+    /// Records the bytes of `read` in [`PENDING_BYTES_SERVED`] if it was started for a pending
+    /// LEGACY file. Without tests this is the identity.
+    #[cfg(test)]
+    fn watch_pending<'a, T: Send + 'a>(
+        pending: bool,
+        len: fn(&T) -> usize,
+        read: BoxFuture<'a, parquet::errors::Result<T>>,
+    ) -> BoxFuture<'a, parquet::errors::Result<T>> {
+        async move {
+            let result = read.await;
+            if pending && let Ok(value) = &result {
+                PENDING_BYTES_SERVED.fetch_add(len(value), Ordering::Relaxed);
+            }
+            result
+        }
+        .boxed()
+    }
+
+    #[cfg(not(test))]
+    #[inline(always)]
+    fn watch_pending<'a, T: Send + 'a>(
+        _pending: bool,
+        _len: fn(&T) -> usize,
+        read: BoxFuture<'a, parquet::errors::Result<T>>,
+    ) -> BoxFuture<'a, parquet::errors::Result<T>> {
+        read
     }
 
     impl AsyncFileReader for RebaseAwareAsyncFileReader {
@@ -2323,7 +2384,12 @@ mod datafusion_layer {
             if let Err(err) = self.ensure_claimed() {
                 return futures::future::ready(Err(err)).boxed();
             }
-            self.inner.get_bytes(range)
+            let pending = self.is_pending_legacy();
+            watch_pending(
+                pending,
+                |bytes: &Bytes| bytes.len(),
+                self.inner.get_bytes(range),
+            )
         }
 
         fn get_byte_ranges(
@@ -2333,7 +2399,12 @@ mod datafusion_layer {
             if let Err(err) = self.ensure_claimed() {
                 return futures::future::ready(Err(err)).boxed();
             }
-            self.inner.get_byte_ranges(ranges)
+            let pending = self.is_pending_legacy();
+            watch_pending(
+                pending,
+                |chunks: &Vec<Bytes>| chunks.iter().map(Bytes::len).sum(),
+                self.inner.get_byte_ranges(ranges),
+            )
         }
 
         fn get_metadata<'a>(
@@ -3238,8 +3309,8 @@ mod datafusion_layer {
 pub(crate) use datafusion_layer::CoverageTracker;
 #[cfg(all(feature = "datafusion", test))]
 pub(crate) use datafusion_layer::{
-    AdapterFault, TRACKED_OPENS, inject_adapter_fault, inject_adapter_fault_once,
-    without_legacy_temporal_pruning_for_test,
+    AdapterFault, PENDING_BYTES_SERVED, PENDING_READS_REFUSED, TRACKED_OPENS, inject_adapter_fault,
+    inject_adapter_fault_once, without_legacy_temporal_pruning_for_test,
 };
 #[cfg(feature = "datafusion")]
 pub(crate) use datafusion_layer::{
