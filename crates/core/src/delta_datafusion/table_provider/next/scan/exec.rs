@@ -5,7 +5,7 @@
 
 use std::collections::{HashSet, VecDeque};
 use std::pin::Pin;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::task::{Context, Poll};
 
 use arrow::array::{RecordBatch, StringArray};
@@ -34,8 +34,8 @@ use datafusion::physical_plan::statistics::{ChildStats, StatisticsArgs};
 use datafusion::physical_plan::{
     ChildrenPropertiesMode, DisplayAs, DisplayFormatType, ExecutionPlan,
     InputDistributionRequirements, PhysicalExpr, ReplaceChildrenOptions, Statistics,
-    coalesce_partitions::CoalescePartitionsExec, stream::RecordBatchStreamAdapter,
-    union::UnionExec,
+    coalesce_partitions::CoalescePartitionsExec, repartition::RepartitionExec,
+    stream::RecordBatchStreamAdapter, union::UnionExec,
 };
 use datafusion::scalar::ScalarValue;
 use datafusion_datasource::{
@@ -148,6 +148,8 @@ pub struct DeltaScanExec {
     rebases_datetimes: bool,
     /// The scan stream converts the decoded batches itself, see [`Self::with_datetime_rebase`].
     rebase_after_decode: bool,
+    /// Final DV-child validation, shared by every partition execution of this plan instance.
+    dv_child_topology_validation: OnceLock<std::result::Result<(), String>>,
     /// Fault injection for tests: the scan streams convert nothing.
     #[cfg(test)]
     skip_decoded_rebase: bool,
@@ -215,6 +217,7 @@ impl DeltaScanExec {
             file_pruner: None,
             rebases_datetimes: false,
             rebase_after_decode: false,
+            dv_child_topology_validation: OnceLock::new(),
             #[cfg(test)]
             skip_decoded_rebase: false,
         }
@@ -261,6 +264,7 @@ impl DeltaScanExec {
     fn with_new_input_same_properties(&self, input: Arc<dyn ExecutionPlan>) -> Self {
         Self {
             input,
+            dv_child_topology_validation: OnceLock::new(),
             ..Self::clone(self)
         }
     }
@@ -269,6 +273,7 @@ impl DeltaScanExec {
         Self {
             properties: plan_properties(&self.scan_plan, &input),
             input,
+            dv_child_topology_validation: OnceLock::new(),
             ..Self::clone(self)
         }
     }
@@ -342,27 +347,29 @@ impl DeltaScanExec {
             plan: &Arc<dyn ExecutionPlan>,
             expected: &super::PhysicalFileIdentityMap,
             sources: &HashSet<usize>,
-            file_filter_id: Option<u64>,
             observed: &mut HashSet<String>,
         ) -> Result<()> {
             if let Some(fetch) = plan.fetch() {
                 return plan_err!("DV child has fetch limit {fetch}");
             }
             if let Some(coalesce) = plan.downcast_ref::<CoalescePartitionsExec>() {
-                return visit(
-                    coalesce.input(),
-                    expected,
-                    sources,
-                    file_filter_id,
-                    observed,
-                );
+                return visit(coalesce.input(), expected, sources, observed);
+            }
+            if plan.downcast_ref::<RepartitionExec>().is_some() {
+                return plan_err!("DV child contains RepartitionExec");
             }
             if let Some(guard) = plan.downcast_ref::<rebase::RebaseCoverageExec>() {
-                return visit(guard.input(), expected, sources, file_filter_id, observed);
+                if guard.input().downcast_ref::<RepartitionExec>().is_some() {
+                    return plan_err!("DV child contains RepartitionExec");
+                }
+                if guard.input().downcast_ref::<DataSourceExec>().is_none() {
+                    return plan_err!("DV coverage guard must sit directly on its scan");
+                }
+                return visit(guard.input(), expected, sources, observed);
             }
             if let Some(union) = plan.downcast_ref::<UnionExec>() {
                 for input in union.inputs() {
-                    visit(input, expected, sources, file_filter_id, observed)?;
+                    visit(input, expected, sources, observed)?;
                 }
                 return Ok(());
             }
@@ -382,16 +389,6 @@ impl DeltaScanExec {
             ) {
                 return plan_err!("DV child has invalid file group partitioning");
             }
-            // The only allowed filter is the file filter of the runtime file pruner. It skips
-            // whole files, so the rows of a kept file stay aligned with its deletion vector.
-            if let Some(filter) = config.file_source.filter()
-                && (file_filter_id.is_none() || filter.expression_id() != file_filter_id)
-            {
-                return plan_err!(
-                    "DeltaScanExec rejects file source filters during sequential deletion vector scans"
-                );
-            }
-
             for group in &config.file_groups {
                 for file in group.iter() {
                     let Some(file_id) = file.partition_values.first().and_then(scalar_file_id)
@@ -422,18 +419,24 @@ impl DeltaScanExec {
         let expected = self.dv_state.physical_file_identities().ok_or_else(|| {
             internal_datafusion_err!("DV child validation requires physical state")
         })?;
-        let file_filter_id = self
-            .file_pruner
-            .as_ref()
-            .and_then(|pruner| pruner.predicate().expression_id());
         let mut observed = HashSet::new();
         let mut sources = HashSet::new();
         collect_sources(&self.input, &mut sources);
-        visit(input, expected, &sources, file_filter_id, &mut observed)?;
+        visit(input, expected, &sources, &mut observed)?;
         if observed.len() != expected.len() {
             return plan_err!("DV child omits selected files");
         }
         Ok(())
+    }
+
+    fn validate_dv_child_topology_once(&self) -> Result<()> {
+        match self.dv_child_topology_validation.get_or_init(|| {
+            self.validate_dv_child_topology(&self.input)
+                .map_err(|error| error.to_string())
+        }) {
+            Ok(()) => Ok(()),
+            Err(message) => plan_err!("{message}"),
+        }
     }
 
     /// Transform the statistics from the inner physical parquet read plan to the logical
@@ -547,12 +550,17 @@ impl ExecutionPlan for DeltaScanExec {
         self.input_distribution_requirements().into_per_child()
     }
 
+    fn benefits_from_input_partitioning(&self) -> Vec<bool> {
+        vec![
+            !self.has_deletion_vectors()
+                && self.scan_plan.contract.retained_row_index_field().is_none(),
+        ]
+    }
+
     fn input_distribution_requirements(&self) -> InputDistributionRequirements {
-        if self.scan_plan.contract.retained_row_index_field().is_some()
-            || self.has_deletion_vectors()
-        {
+        if self.scan_plan.contract.retained_row_index_field().is_some() {
             // DeltaScanExec requires one stream to preserve physical row order for retained row
-            // indexes. DV scans also use one stream.
+            // indexes.
             InputDistributionRequirements::new(vec![Distribution::SinglePartition])
         } else {
             InputDistributionRequirements::new(vec![Distribution::UnspecifiedDistribution])
@@ -576,12 +584,16 @@ impl ExecutionPlan for DeltaScanExec {
         if self.has_deletion_vectors() {
             self.validate_dv_child_topology(&input)?;
         }
-        match options.children_properties {
-            ChildrenPropertiesMode::Keep => {
-                Ok(Arc::new(self.with_new_input_same_properties(input)))
-            }
-            ChildrenPropertiesMode::Recompute => Ok(Arc::new(self.with_new_input(input))),
+        let replacement = match options.children_properties {
+            ChildrenPropertiesMode::Keep => self.with_new_input_same_properties(input),
+            ChildrenPropertiesMode::Recompute => self.with_new_input(input),
+        };
+        if replacement.has_deletion_vectors() {
+            replacement
+                .dv_child_topology_validation
+                .get_or_init(|| Ok(()));
         }
+        Ok(Arc::new(replacement))
     }
 
     fn with_new_children(
@@ -599,11 +611,14 @@ impl ExecutionPlan for DeltaScanExec {
         target_partitions: usize,
         config: &ConfigOptions,
     ) -> Result<Option<Arc<dyn ExecutionPlan>>> {
-        if self.scan_plan.contract.retained_row_index_field().is_some()
-            || self.has_deletion_vectors()
-        {
-            // A DeltaScanStream stores row ordinals for one execution partition.
-            // DataFusion can split a file across streams after repartitioning.
+        if self.scan_plan.contract.retained_row_index_field().is_some() {
+            // Retained row indexes use per-partition ordinal state and keep their planned file
+            // ownership rather than asking this node to repartition again.
+            return Ok(None);
+        }
+        if self.has_deletion_vectors() {
+            // DV file groups are already balanced during planning. Declining another repartition
+            // also keeps every RebaseCoverageExec directly on its Parquet scan.
             return Ok(None);
         }
 
@@ -619,20 +634,22 @@ impl ExecutionPlan for DeltaScanExec {
         partition: usize,
         context: Arc<TaskContext>,
     ) -> Result<SendableRecordBatchStream> {
+        // Optimizer rules can replace children after initial construction. Revalidate the exact
+        // final child immediately before it receives this partition's execution-local rebase
+        // tracker. In particular, no RepartitionExec may initialize several guarded inputs with
+        // the first output partition's TaskContext.
+        if self.has_deletion_vectors() {
+            self.validate_dv_child_topology_once()?;
+        }
+
         // Normal planning enforces this through EnforceDistribution. Keep this check for
         // callers that build DeltaScanExec directly or replace its child plan.
         let retains_row_index = self.scan_plan.contract.retained_row_index_field().is_some();
-        let has_deletion_vectors = self.has_deletion_vectors();
-        if retains_row_index || has_deletion_vectors {
+        if retains_row_index {
             let input_partition_count = self.input.properties().partitioning.partition_count();
             if input_partition_count > 1 {
-                if retains_row_index {
-                    return plan_err!(
-                        "DeltaScanExec retained row indexes require a single input partition, got {input_partition_count}"
-                    );
-                }
                 return plan_err!(
-                    "DeltaScanExec sequential deletion vectors require a single input partition, got {input_partition_count}"
+                    "DeltaScanExec retained row indexes require a single input partition, got {input_partition_count}"
                 );
             }
         }
@@ -1070,7 +1087,9 @@ impl DeltaScanStream {
             )
         })?;
 
-        // MERGE keys surviving rows by one-based ordinal. DV positions are zero-based.
+        // MERGE keys surviving rows by one-based ordinal. These retained indexes intentionally
+        // count rows emitted after Parquet predicate and DV filtering, while physical DV positions
+        // are zero-based absolute file positions carried in a separate virtual column.
         let values = if row_count == 0 {
             Vec::new()
         } else {
@@ -1418,7 +1437,7 @@ mod tests {
         let scan = provider
             .scan(
                 &session.state(),
-                Some(&vec![data_idx, file_id_idx]),
+                Some(&[data_idx, file_id_idx]),
                 &[col("letter").eq(lit("b"))],
                 None,
             )
@@ -1449,7 +1468,7 @@ mod tests {
         let id_idx = provider.schema().index_of("id").unwrap();
 
         let scan = provider
-            .scan(&session.state(), Some(&vec![id_idx]), &[], None)
+            .scan(&session.state(), Some(&[id_idx]), &[], None)
             .await?;
 
         let downcast = scan.downcast_ref::<DeltaScanExec>();
@@ -1598,7 +1617,7 @@ mod tests {
         let scan = provider
             .scan(
                 &session.state(),
-                Some(&vec![id_idx]),
+                Some(&[id_idx]),
                 &[col("file_id").eq(lit("file:///tmp/part-00000.parquet"))],
                 None,
             )
@@ -2147,7 +2166,10 @@ mod tests {
             .downcast_ref::<DeltaScanExec>()
             .expect("planner must return DeltaScanExec");
 
-        assert!(!exec.supports_limit_pushdown());
+        assert!(matches!(
+            exec.limit_behavior(),
+            datafusion::physical_plan::execution_plan::LimitBehavior::Stops
+        ));
         assert!(matches!(
             exec.cardinality_effect(),
             CardinalityEffect::LowerEqual
@@ -2416,12 +2438,14 @@ mod tests {
         let optimized_scan = optimized
             .downcast_ref::<DeltaScanExec>()
             .expect("optimizer must retain DeltaScanExec");
-        assert!(
+        assert_eq!(
             optimized_scan
                 .input
-                .downcast_ref::<CoalescePartitionsExec>()
-                .is_some(),
-            "fixture must exercise multiple file groups under one coalescing node"
+                .properties()
+                .output_partitioning()
+                .partition_count(),
+            2,
+            "fixture must retain both DV file groups as output partitions"
         );
 
         let (first, second) = tokio::join!(
@@ -2521,10 +2545,61 @@ mod tests {
         Ok(dir)
     }
 
+    fn persisted_dv_descriptor(
+        dir: &tempfile::TempDir,
+        name: &str,
+        deleted_rows: impl IntoIterator<Item = u64>,
+    ) -> TestResult<serde_json::Value> {
+        use delta_kernel::actions::deletion_vector_writer::{
+            KernelDeletionVector, StreamingDeletionVectorWriter,
+        };
+
+        let dv_path = dir.path().join(name);
+        let mut output = std::fs::File::create(&dv_path)?;
+        let mut writer = StreamingDeletionVectorWriter::new(&mut output);
+        let mut dv = KernelDeletionVector::new();
+        dv.add_deleted_row_indexes(deleted_rows);
+        let written = writer.write_deletion_vector(dv)?;
+        writer.finalize()?;
+        Ok(serde_json::json!({
+            "storageType": "p",
+            "pathOrInlineDv": url::Url::from_file_path(dv_path).unwrap().as_str(),
+            "offset": written.offset,
+            "sizeInBytes": written.size_in_bytes,
+            "cardinality": written.cardinality,
+        }))
+    }
+
+    fn replace_fixture_dv(
+        dir: &tempfile::TempDir,
+        deleted_rows: impl IntoIterator<Item = u64>,
+    ) -> TestResult {
+        let descriptor = persisted_dv_descriptor(dir, "dv-0.bin", deleted_rows)?;
+        let log = dir.path().join("_delta_log/00000000000000000000.json");
+        let mut actions: Vec<serde_json::Value> = std::fs::read_to_string(&log)?
+            .lines()
+            .map(serde_json::from_str)
+            .collect::<Result<_, _>>()?;
+        let add = actions
+            .iter_mut()
+            .find(|action| action["add"]["path"] == "part-0.parquet")
+            .expect("fixture must contain the DV file");
+        add["add"]["deletionVector"] = descriptor;
+        std::fs::write(
+            log,
+            actions
+                .iter()
+                .map(serde_json::Value::to_string)
+                .collect::<Vec<_>>()
+                .join("\n"),
+        )?;
+        Ok(())
+    }
+
     fn physical_dv_fixture_with_prunable_non_dv_file() -> TestResult<tempfile::TempDir> {
         use parquet::arrow::ArrowWriter;
 
-        let dir = physical_dv_fixture()?;
+        let dir = physical_dv_fixture_with_three_row_groups()?;
         let path = dir.path().join("part-1.parquet");
         let schema = Arc::new(Schema::new(vec![Field::new("id", DataType::Int64, false)]));
         let mut writer = ArrowWriter::try_new(std::fs::File::create(&path)?, schema.clone(), None)?;
@@ -2559,6 +2634,403 @@ mod tests {
         std::fs::write(
             log,
             actions
+                .iter()
+                .map(serde_json::Value::to_string)
+                .collect::<Vec<_>>()
+                .join("\n"),
+        )?;
+        Ok(dir)
+    }
+
+    fn physical_dv_fixture_with_three_row_groups() -> TestResult<tempfile::TempDir> {
+        use parquet::arrow::ArrowWriter;
+
+        let dir = physical_dv_fixture()?;
+        let path = dir.path().join("part-0.parquet");
+        let schema = Arc::new(Schema::new(vec![Field::new("id", DataType::Int64, false)]));
+        let mut writer = ArrowWriter::try_new(std::fs::File::create(&path)?, schema.clone(), None)?;
+        for ids in [vec![0, 1, 2], vec![3, 4, 5], vec![6, 7, 8]] {
+            writer.write(&RecordBatch::try_new(
+                schema.clone(),
+                vec![Arc::new(arrow_array::Int64Array::from(ids))],
+            )?)?;
+            writer.flush()?;
+        }
+        writer.close()?;
+
+        let log = dir.path().join("_delta_log/00000000000000000000.json");
+        let mut actions: Vec<serde_json::Value> = std::fs::read_to_string(&log)?
+            .lines()
+            .map(serde_json::from_str)
+            .collect::<Result<_, _>>()?;
+        let add = actions
+            .iter_mut()
+            .find(|action| action["add"]["path"] == "part-0.parquet")
+            .expect("fixture must contain the DV file");
+        add["add"]["size"] = serde_json::json!(std::fs::metadata(&path)?.len());
+        add["add"]["stats"] = serde_json::json!(
+            serde_json::json!({
+                "numRecords": 9,
+                "minValues": {"id": 0},
+                "maxValues": {"id": 8},
+                "nullCount": {"id": 0},
+            })
+            .to_string()
+        );
+        std::fs::write(
+            log,
+            actions
+                .iter()
+                .map(serde_json::Value::to_string)
+                .collect::<Vec<_>>()
+                .join("\n"),
+        )?;
+        Ok(dir)
+    }
+
+    fn physical_dv_fixture_with_three_row_groups_without_stats() -> TestResult<tempfile::TempDir> {
+        let dir = physical_dv_fixture_with_three_row_groups()?;
+        let log = dir.path().join("_delta_log/00000000000000000000.json");
+        let mut actions: Vec<serde_json::Value> = std::fs::read_to_string(&log)?
+            .lines()
+            .map(serde_json::from_str)
+            .collect::<Result<_, _>>()?;
+        let add = actions
+            .iter_mut()
+            .find(|action| action["add"]["path"] == "part-0.parquet")
+            .expect("fixture must contain the DV file");
+        add["add"]["stats"] = serde_json::Value::Null;
+        std::fs::write(
+            log,
+            actions
+                .iter()
+                .map(serde_json::Value::to_string)
+                .collect::<Vec<_>>()
+                .join("\n"),
+        )?;
+        Ok(dir)
+    }
+
+    fn physical_dv_fixture_with_large_middle_row_group() -> TestResult<tempfile::TempDir> {
+        use parquet::arrow::ArrowWriter;
+        use parquet::basic::Compression;
+        use parquet::file::properties::WriterProperties;
+
+        let dir = physical_dv_fixture()?;
+        let path = dir.path().join("part-0.parquet");
+        let schema = Arc::new(Schema::new(vec![Field::new("id", DataType::Int64, false)]));
+        let properties = WriterProperties::builder()
+            .set_compression(Compression::UNCOMPRESSED)
+            .set_dictionary_enabled(false)
+            .build();
+        let mut writer = ArrowWriter::try_new(
+            std::fs::File::create(&path)?,
+            schema.clone(),
+            Some(properties),
+        )?;
+        for ids in [
+            vec![0, 1, 2],
+            (3..10_003).collect::<Vec<_>>(),
+            vec![20_000, 20_001, 20_002],
+        ] {
+            writer.write(&RecordBatch::try_new(
+                schema.clone(),
+                vec![Arc::new(arrow_array::Int64Array::from(ids))],
+            )?)?;
+            writer.flush()?;
+        }
+        writer.close()?;
+
+        let log = dir.path().join("_delta_log/00000000000000000000.json");
+        let mut actions: Vec<serde_json::Value> = std::fs::read_to_string(&log)?
+            .lines()
+            .map(serde_json::from_str)
+            .collect::<Result<_, _>>()?;
+        let add = actions
+            .iter_mut()
+            .find(|action| action["add"]["path"] == "part-0.parquet")
+            .expect("fixture must contain the DV file");
+        add["add"]["size"] = serde_json::json!(std::fs::metadata(&path)?.len());
+        add["add"]["stats"] = serde_json::json!(
+            serde_json::json!({
+                "numRecords": 10_006,
+                "minValues": {"id": 0},
+                "maxValues": {"id": 20_002},
+                "nullCount": {"id": 0},
+            })
+            .to_string()
+        );
+        std::fs::write(
+            log,
+            actions
+                .iter()
+                .map(serde_json::Value::to_string)
+                .collect::<Vec<_>>()
+                .join("\n"),
+        )?;
+        Ok(dir)
+    }
+
+    fn physical_dv_fixture_with_page_indexes() -> TestResult<tempfile::TempDir> {
+        use parquet::arrow::ArrowWriter;
+        use parquet::file::properties::WriterProperties;
+
+        let dir = physical_dv_fixture()?;
+        let path = dir.path().join("part-0.parquet");
+        let schema = Arc::new(Schema::new(vec![Field::new("id", DataType::Int64, false)]));
+        let properties = WriterProperties::builder()
+            .set_data_page_row_count_limit(3)
+            .set_max_row_group_row_count(Some(12))
+            .build();
+        let mut writer = ArrowWriter::try_new(
+            std::fs::File::create(&path)?,
+            schema.clone(),
+            Some(properties),
+        )?;
+        let batch = RecordBatch::try_new(
+            schema,
+            vec![Arc::new(arrow_array::Int64Array::from_iter_values(0..12))],
+        )?;
+        for offset in (0..12).step_by(3) {
+            writer.write(&batch.slice(offset, 3))?;
+        }
+        writer.close()?;
+
+        let log = dir.path().join("_delta_log/00000000000000000000.json");
+        let mut actions: Vec<serde_json::Value> = std::fs::read_to_string(&log)?
+            .lines()
+            .map(serde_json::from_str)
+            .collect::<Result<_, _>>()?;
+        let add = actions
+            .iter_mut()
+            .find(|action| action["add"]["path"] == "part-0.parquet")
+            .expect("fixture must contain the DV file");
+        add["add"]["size"] = serde_json::json!(std::fs::metadata(&path)?.len());
+        add["add"]["stats"] = serde_json::json!(
+            serde_json::json!({
+                "numRecords": 12,
+                "minValues": {"id": 0},
+                "maxValues": {"id": 11},
+                "nullCount": {"id": 0},
+            })
+            .to_string()
+        );
+        std::fs::write(
+            log,
+            actions
+                .iter()
+                .map(serde_json::Value::to_string)
+                .collect::<Vec<_>>()
+                .join("\n"),
+        )?;
+        Ok(dir)
+    }
+
+    fn physical_dv_fixture_with_page_index_gap() -> TestResult<tempfile::TempDir> {
+        use parquet::arrow::ArrowWriter;
+        use parquet::file::properties::WriterProperties;
+
+        let dir = physical_dv_fixture()?;
+        let path = dir.path().join("part-0.parquet");
+        let schema = Arc::new(Schema::new(vec![Field::new("id", DataType::Int64, false)]));
+        let properties = WriterProperties::builder()
+            .set_data_page_row_count_limit(3)
+            .set_max_row_group_row_count(Some(6))
+            .build();
+        let mut writer = ArrowWriter::try_new(
+            std::fs::File::create(&path)?,
+            schema.clone(),
+            Some(properties),
+        )?;
+        let batch = RecordBatch::try_new(
+            schema,
+            vec![Arc::new(arrow_array::Int64Array::from(vec![
+                0, 1, 2, 100, 101, 102,
+            ]))],
+        )?;
+        for offset in [0, 3] {
+            writer.write(&batch.slice(offset, 3))?;
+        }
+        writer.close()?;
+
+        let log = dir.path().join("_delta_log/00000000000000000000.json");
+        let mut actions: Vec<serde_json::Value> = std::fs::read_to_string(&log)?
+            .lines()
+            .map(serde_json::from_str)
+            .collect::<Result<_, _>>()?;
+        let add = actions
+            .iter_mut()
+            .find(|action| action["add"]["path"] == "part-0.parquet")
+            .expect("fixture must contain the DV file");
+        add["add"]["size"] = serde_json::json!(std::fs::metadata(&path)?.len());
+        add["add"]["stats"] = serde_json::json!(
+            serde_json::json!({
+                "numRecords": 6,
+                "minValues": {"id": 0},
+                "maxValues": {"id": 102},
+                "nullCount": {"id": 0},
+            })
+            .to_string()
+        );
+        std::fs::write(
+            log,
+            actions
+                .iter()
+                .map(serde_json::Value::to_string)
+                .collect::<Vec<_>>()
+                .join("\n"),
+        )?;
+        Ok(dir)
+    }
+
+    fn physical_inline_dv_fixture() -> TestResult<tempfile::TempDir> {
+        use parquet::arrow::ArrowWriter;
+
+        let dir = physical_dv_fixture()?;
+        let path = dir.path().join("part-0.parquet");
+        let schema = Arc::new(Schema::new(vec![Field::new("id", DataType::Int64, false)]));
+        let mut writer = ArrowWriter::try_new(std::fs::File::create(&path)?, schema.clone(), None)?;
+        for offset in (0..30).step_by(10) {
+            writer.write(&RecordBatch::try_new(
+                schema.clone(),
+                vec![Arc::new(arrow_array::Int64Array::from_iter_values(
+                    offset..offset + 10,
+                ))],
+            )?)?;
+            writer.flush()?;
+        }
+        writer.close()?;
+
+        let log = dir.path().join("_delta_log/00000000000000000000.json");
+        let mut actions: Vec<serde_json::Value> = std::fs::read_to_string(&log)?
+            .lines()
+            .map(serde_json::from_str)
+            .collect::<Result<_, _>>()?;
+        let add = actions
+            .iter_mut()
+            .find(|action| action["add"]["path"] == "part-0.parquet")
+            .expect("fixture must contain the DV file");
+        add["add"]["size"] = serde_json::json!(std::fs::metadata(&path)?.len());
+        add["add"]["stats"] = serde_json::json!(
+            serde_json::json!({
+                "numRecords": 30,
+                "minValues": {"id": 0},
+                "maxValues": {"id": 29},
+                "nullCount": {"id": 0},
+            })
+            .to_string()
+        );
+        // This portable inline bitmap deletes rows 3, 4, 7, 11, 18, and 29.
+        add["add"]["deletionVector"] = serde_json::json!({
+            "storageType": "i",
+            "pathOrInlineDv": "^Bg9^0rr910000000000iXQKl0rr91000f55c8Xg0@@D72lkbi5=-{L",
+            "sizeInBytes": 44,
+            "cardinality": 6,
+        });
+        std::fs::write(
+            log,
+            actions
+                .iter()
+                .map(serde_json::Value::to_string)
+                .collect::<Vec<_>>()
+                .join("\n"),
+        )?;
+        std::fs::remove_file(dir.path().join("dv-0.bin"))?;
+        Ok(dir)
+    }
+
+    fn physical_column_mapped_dv_fixture() -> TestResult<tempfile::TempDir> {
+        use parquet::arrow::ArrowWriter;
+        use serde_json::json;
+
+        const PHYSICAL_ID: &str = "col-physical-id";
+        let dir = tempfile::tempdir()?;
+        std::fs::create_dir(dir.path().join("_delta_log"))?;
+        let path = dir.path().join("part-0.parquet");
+        let schema = Arc::new(Schema::new(vec![Field::new(
+            PHYSICAL_ID,
+            DataType::Int64,
+            false,
+        )]));
+        let mut writer = ArrowWriter::try_new(std::fs::File::create(&path)?, schema.clone(), None)?;
+        for ids in [vec![0, 1, 2], vec![3, 4, 5], vec![6, 7, 8]] {
+            writer.write(&RecordBatch::try_new(
+                schema.clone(),
+                vec![Arc::new(arrow_array::Int64Array::from(ids))],
+            )?)?;
+            writer.flush()?;
+        }
+        writer.close()?;
+        let deletion_vector = persisted_dv_descriptor(&dir, "dv-0.bin", [1, 4])?;
+        let table_schema = json!({"type":"struct","fields":[{
+            "name":"id","type":"long","nullable":false,"metadata":{
+                "delta.columnMapping.id": 1,
+                "delta.columnMapping.physicalName": PHYSICAL_ID,
+            }
+        }]});
+        let actions = [
+            json!({"protocol":{"minReaderVersion":3,"minWriterVersion":7,
+                "readerFeatures":["columnMapping","deletionVectors"],
+                "writerFeatures":["columnMapping","deletionVectors"]}}),
+            json!({"metaData":{"id":"c75e5410-d53e-4fb3-b848-2e595cda0002",
+                "format":{"provider":"parquet","options":{}},
+                "schemaString":table_schema.to_string(),"partitionColumns":[],
+                "configuration":{"delta.columnMapping.mode":"name",
+                    "delta.columnMapping.maxColumnId":"1"}}}),
+            json!({"add":{
+                "path":"part-0.parquet","partitionValues":{},
+                "size":std::fs::metadata(&path)?.len(),"modificationTime":0,"dataChange":true,
+                "stats":json!({"numRecords":9,"minValues":{PHYSICAL_ID:0},
+                    "maxValues":{PHYSICAL_ID:8},"nullCount":{PHYSICAL_ID:0}}).to_string(),
+                "deletionVector":deletion_vector,
+            }}),
+        ];
+        std::fs::write(
+            dir.path().join("_delta_log/00000000000000000000.json"),
+            actions
+                .iter()
+                .map(serde_json::Value::to_string)
+                .collect::<Vec<_>>()
+                .join("\n"),
+        )?;
+        Ok(dir)
+    }
+
+    fn physical_dv_fixture_many(file_count: usize) -> TestResult<tempfile::TempDir> {
+        let dir = physical_dv_fixture()?;
+        let log = dir.path().join("_delta_log/00000000000000000000.json");
+        let actions: Vec<serde_json::Value> = std::fs::read_to_string(&log)?
+            .lines()
+            .map(serde_json::from_str)
+            .collect::<Result<_, _>>()?;
+        let mut rewritten = actions
+            .iter()
+            .filter(|action| action.get("protocol").is_some() || action.get("metaData").is_some())
+            .cloned()
+            .collect::<Vec<_>>();
+        let template = actions
+            .iter()
+            .find(|action| action["add"]["path"] == "part-0.parquet")
+            .expect("fixture must contain the DV file")
+            .clone();
+        let template_path = dir.path().join("part-0.parquet");
+        for index in 0..file_count {
+            let path = format!("part-{index}.parquet");
+            if index != 0 {
+                std::fs::copy(&template_path, dir.path().join(&path))?;
+            }
+            let mut add = template.clone();
+            add["add"]["path"] = serde_json::Value::String(path);
+            add["add"]["deletionVector"] = persisted_dv_descriptor(
+                &dir,
+                &format!("dv-{index}.bin"),
+                [u64::try_from(index % 6)?],
+            )?;
+            rewritten.push(add);
+        }
+        std::fs::write(
+            log,
+            rewritten
                 .iter()
                 .map(serde_json::Value::to_string)
                 .collect::<Vec<_>>()
@@ -2716,6 +3188,942 @@ mod tests {
         }
     }
 
+    #[derive(Debug)]
+    struct DvScanRequest {
+        kind: &'static str,
+        path: String,
+        range: Option<std::ops::Range<u64>>,
+    }
+
+    #[derive(Debug)]
+    struct DvScanCountingStore {
+        inner: Arc<dyn object_store::ObjectStore>,
+        dv_delay: std::time::Duration,
+        dv_barrier: Option<Arc<tokio::sync::Barrier>>,
+        fail_first_dv: std::sync::atomic::AtomicBool,
+        first_dv_failure_started: Option<tokio::sync::watch::Sender<bool>>,
+        dv_in_flight: std::sync::atomic::AtomicUsize,
+        dv_max_in_flight: std::sync::atomic::AtomicUsize,
+        requested_bytes: std::sync::atomic::AtomicUsize,
+        requests: std::sync::Mutex<Vec<DvScanRequest>>,
+    }
+
+    impl DvScanCountingStore {
+        fn new(inner: Arc<dyn object_store::ObjectStore>, dv_delay: std::time::Duration) -> Self {
+            Self {
+                inner,
+                dv_delay,
+                dv_barrier: None,
+                fail_first_dv: Default::default(),
+                first_dv_failure_started: None,
+                dv_in_flight: Default::default(),
+                dv_max_in_flight: Default::default(),
+                requested_bytes: Default::default(),
+                requests: Default::default(),
+            }
+        }
+
+        fn with_dv_barrier(inner: Arc<dyn object_store::ObjectStore>, participants: usize) -> Self {
+            let mut store = Self::new(inner, std::time::Duration::ZERO);
+            store.dv_barrier = Some(Arc::new(tokio::sync::Barrier::new(participants)));
+            store
+        }
+
+        fn failing_first_dv(inner: Arc<dyn object_store::ObjectStore>) -> Self {
+            let mut store = Self::new(inner, std::time::Duration::ZERO);
+            store.fail_first_dv = std::sync::atomic::AtomicBool::new(true);
+            store.first_dv_failure_started = Some(tokio::sync::watch::channel(false).0);
+            store
+        }
+
+        fn dv_max_in_flight(&self) -> usize {
+            self.dv_max_in_flight
+                .load(std::sync::atomic::Ordering::Acquire)
+        }
+
+        fn clear_requests(&self) {
+            self.requests.lock().unwrap().clear();
+            self.requested_bytes
+                .store(0, std::sync::atomic::Ordering::Release);
+        }
+
+        fn requested_ranges(&self, suffix: &str) -> Vec<std::ops::Range<u64>> {
+            self.requests
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|request| request.kind == "GET" && request.path.ends_with(suffix))
+                .filter_map(|request| request.range.clone())
+                .collect()
+        }
+
+        fn requested_bytes(&self) -> usize {
+            self.requested_bytes
+                .load(std::sync::atomic::Ordering::Acquire)
+        }
+
+        fn request_count(&self, kind: &str, suffix: &str) -> usize {
+            self.requests
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|request| request.kind == kind && request.path.ends_with(suffix))
+                .count()
+        }
+
+        fn dv_get_count(&self) -> usize {
+            self.requests
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|request| request.kind == "GET" && request.path.ends_with(".bin"))
+                .count()
+        }
+
+        fn record(
+            &self,
+            kind: &'static str,
+            location: &object_store::path::Path,
+            range: Option<std::ops::Range<u64>>,
+        ) {
+            if kind == "GET"
+                && let Some(range) = &range
+            {
+                self.requested_bytes.fetch_add(
+                    usize::try_from(range.end - range.start).unwrap(),
+                    std::sync::atomic::Ordering::Relaxed,
+                );
+            }
+            self.requests.lock().unwrap().push(DvScanRequest {
+                kind,
+                path: location.to_string(),
+                range,
+            });
+        }
+
+        async fn delay_dv_read(
+            &self,
+            location: &object_store::path::Path,
+        ) -> object_store::Result<()> {
+            use std::sync::atomic::Ordering;
+            if !location.as_ref().ends_with(".bin") {
+                return Ok(());
+            }
+            let in_flight = self.dv_in_flight.fetch_add(1, Ordering::AcqRel) + 1;
+            self.dv_max_in_flight.fetch_max(in_flight, Ordering::AcqRel);
+            if let Some(barrier) = &self.dv_barrier
+                && tokio::time::timeout(std::time::Duration::from_secs(10), barrier.wait())
+                    .await
+                    .is_err()
+            {
+                self.dv_in_flight.fetch_sub(1, Ordering::AcqRel);
+                return Err(object_store::Error::Generic {
+                    store: "DvScanCountingStore",
+                    source: Box::new(std::io::Error::new(
+                        std::io::ErrorKind::TimedOut,
+                        "timed out waiting for concurrent DV reads",
+                    )),
+                });
+            }
+            tokio::time::sleep(self.dv_delay).await;
+            self.dv_in_flight.fetch_sub(1, Ordering::AcqRel);
+            Ok(())
+        }
+    }
+
+    impl std::fmt::Display for DvScanCountingStore {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            write!(f, "DvScanCountingStore")
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl object_store::ObjectStore for DvScanCountingStore {
+        async fn put_opts(
+            &self,
+            location: &object_store::path::Path,
+            payload: object_store::PutPayload,
+            opts: object_store::PutOptions,
+        ) -> object_store::Result<object_store::PutResult> {
+            self.inner.put_opts(location, payload, opts).await
+        }
+
+        async fn put_multipart_opts(
+            &self,
+            location: &object_store::path::Path,
+            opts: object_store::PutMultipartOptions,
+        ) -> object_store::Result<Box<dyn object_store::MultipartUpload>> {
+            self.inner.put_multipart_opts(location, opts).await
+        }
+
+        async fn get_opts(
+            &self,
+            location: &object_store::path::Path,
+            opts: object_store::GetOptions,
+        ) -> object_store::Result<object_store::GetResult> {
+            use object_store::GetRange;
+            let range = match &opts.range {
+                Some(GetRange::Bounded(range)) => Some(range.clone()),
+                _ => None,
+            };
+            self.record(if opts.head { "HEAD" } else { "GET" }, location, range);
+            if location.as_ref().ends_with(".bin") {
+                if self
+                    .fail_first_dv
+                    .swap(false, std::sync::atomic::Ordering::AcqRel)
+                {
+                    if let Some(started) = &self.first_dv_failure_started {
+                        started.send_replace(true);
+                    }
+                    return Err(object_store::Error::Generic {
+                        store: "DvScanCountingStore",
+                        source: Box::new(std::io::Error::other("injected DV read failure")),
+                    });
+                }
+                if let Some(started) = &self.first_dv_failure_started {
+                    let mut started = started.subscribe();
+                    let already_started = *started.borrow_and_update();
+                    if !already_started {
+                        started
+                            .changed()
+                            .await
+                            .map_err(|error| object_store::Error::Generic {
+                                store: "DvScanCountingStore",
+                                source: Box::new(error),
+                            })?;
+                    }
+                }
+            }
+            self.delay_dv_read(location).await?;
+            self.inner.get_opts(location, opts).await
+        }
+
+        async fn get_ranges(
+            &self,
+            location: &object_store::path::Path,
+            ranges: &[std::ops::Range<u64>],
+        ) -> object_store::Result<Vec<bytes::Bytes>> {
+            use object_store::ObjectStoreExt as _;
+
+            let mut result = Vec::with_capacity(ranges.len());
+            for range in ranges {
+                self.record("GET", location, Some(range.clone()));
+                result.push(self.inner.get_range(location, range.clone()).await?);
+            }
+            Ok(result)
+        }
+
+        fn delete_stream(
+            &self,
+            locations: futures::stream::BoxStream<
+                'static,
+                object_store::Result<object_store::path::Path>,
+            >,
+        ) -> futures::stream::BoxStream<'static, object_store::Result<object_store::path::Path>>
+        {
+            self.inner.delete_stream(locations)
+        }
+
+        fn list(
+            &self,
+            prefix: Option<&object_store::path::Path>,
+        ) -> futures::stream::BoxStream<'static, object_store::Result<object_store::ObjectMeta>>
+        {
+            let path = prefix.cloned().unwrap_or_default();
+            self.record("LIST", &path, None);
+            self.inner.list(prefix)
+        }
+
+        async fn list_with_delimiter(
+            &self,
+            prefix: Option<&object_store::path::Path>,
+        ) -> object_store::Result<object_store::ListResult> {
+            let path = prefix.cloned().unwrap_or_default();
+            self.record("LIST", &path, None);
+            self.inner.list_with_delimiter(prefix).await
+        }
+
+        async fn copy_opts(
+            &self,
+            from: &object_store::path::Path,
+            to: &object_store::path::Path,
+            opts: object_store::CopyOptions,
+        ) -> object_store::Result<()> {
+            self.inner.copy_opts(from, to, opts).await
+        }
+    }
+
+    fn dv_test_session(target_partitions: usize) -> Arc<datafusion::prelude::SessionContext> {
+        let session = Arc::new(create_session().into_inner());
+        {
+            let state = session.state_ref();
+            let mut state = state.write();
+            let options = state.config_mut().options_mut();
+            options.execution.target_partitions = target_partitions;
+            options.execution.parquet.pushdown_filters = true;
+            options.execution.parquet.pruning = true;
+            options.execution.parquet.enable_page_index = true;
+        }
+        session
+    }
+
+    async fn query_ids(
+        table: &crate::DeltaTable,
+        target_partitions: usize,
+        sql: &str,
+        parquet_pruning: bool,
+    ) -> TestResult<Vec<i64>> {
+        let session = dv_test_session(target_partitions);
+        if !parquet_pruning {
+            let state = session.state_ref();
+            let mut state = state.write();
+            let options = state.config_mut().options_mut();
+            options.execution.parquet.pushdown_filters = false;
+            options.execution.parquet.pruning = false;
+            options.execution.parquet.enable_page_index = false;
+        }
+        session.register_table("dv", table.table_provider().await?)?;
+        let batches = session.sql(sql).await?.collect().await?;
+        let mut ids = batches
+            .iter()
+            .flat_map(|batch| {
+                batch
+                    .column(0)
+                    .as_primitive::<arrow::datatypes::Int64Type>()
+                    .values()
+                    .iter()
+                    .copied()
+            })
+            .collect::<Vec<_>>();
+        ids.sort_unstable();
+        Ok(ids)
+    }
+
+    #[tokio::test]
+    async fn test_dv_scan_parallel_partitions_and_loads() -> TestResult {
+        let fixture = physical_dv_fixture_many(8)?;
+        let table =
+            crate::open_table(url::Url::from_directory_path(fixture.path()).unwrap()).await?;
+        let provider = table.table_provider().build().await?;
+        let session = dv_test_session(4);
+        let store_url = datafusion::execution::object_store::ObjectStoreUrl::local_filesystem();
+        let inner = session.runtime_env().object_store(&store_url)?;
+        let store = Arc::new(DvScanCountingStore::with_dv_barrier(inner, 8));
+        session
+            .runtime_env()
+            .register_object_store(store_url.as_ref(), store.clone());
+
+        let plan = provider.scan(&session.state(), None, &[], None).await?;
+        assert_eq!(
+            store.dv_max_in_flight(),
+            8,
+            "DV loads must overlap at the bounded loader concurrency"
+        );
+        assert_eq!(
+            plan.properties().partitioning.partition_count(),
+            4,
+            "eight DV files should be distributed across target_partitions"
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_single_large_dv_file_declines_file_scan_repartitioning() -> TestResult {
+        fn ranged_file_count(plan: &Arc<dyn ExecutionPlan>) -> usize {
+            let own = plan
+                .downcast_ref::<DataSourceExec>()
+                .and_then(|exec| exec.data_source().downcast_ref::<FileScanConfig>())
+                .map(|config| {
+                    config
+                        .file_groups
+                        .iter()
+                        .flat_map(|group| group.iter())
+                        .filter(|file| file.range.is_some())
+                        .count()
+                })
+                .unwrap_or_default();
+            own + plan
+                .children()
+                .into_iter()
+                .map(ranged_file_count)
+                .sum::<usize>()
+        }
+
+        let fixture = physical_dv_fixture_with_large_middle_row_group()?;
+        let table =
+            crate::open_table(url::Url::from_directory_path(fixture.path()).unwrap()).await?;
+        let provider = table
+            .table_provider()
+            .with_file_paths(["part-0.parquet"])
+            .await?;
+        let session = dv_test_session(4);
+        {
+            let state = session.state_ref();
+            let mut state = state.write();
+            let options = state.config_mut().options_mut();
+            options.optimizer.repartition_file_scans = true;
+            options.optimizer.repartition_file_min_size = 0;
+        }
+        session.register_table("dv", provider)?;
+
+        let plan = session
+            .sql("SELECT id FROM dv WHERE id < 3 OR id >= 20000 ORDER BY id")
+            .await?
+            .create_physical_plan()
+            .await?;
+        assert_eq!(
+            ranged_file_count(&plan),
+            0,
+            "a DV file must retain whole-file ownership under file-scan repartitioning"
+        );
+        let batches = collect(plan, session.task_ctx()).await?;
+        assert_batches_sorted_eq!(
+            [
+                "+-------+",
+                "| id    |",
+                "+-------+",
+                "| 1     |",
+                "| 20000 |",
+                "| 20001 |",
+                "| 20002 |",
+                "+-------+",
+            ],
+            &batches
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_dv_prunes_middle_row_group_without_fetching_bytes() -> TestResult {
+        use parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
+
+        let fixture = physical_dv_fixture_with_large_middle_row_group()?;
+        let parquet_path = fixture.path().join("part-0.parquet");
+        let parquet = std::fs::read(&parquet_path)?;
+        let metadata = ParquetRecordBatchReaderBuilder::try_new(bytes::Bytes::from(parquet))?;
+        let (middle_start, middle_len) = metadata.metadata().row_group(1).column(0).byte_range();
+        let middle_range = middle_start..middle_start + middle_len;
+
+        let table =
+            crate::open_table(url::Url::from_directory_path(fixture.path()).unwrap()).await?;
+        let provider = table
+            .table_provider()
+            .with_file_paths(["part-0.parquet"])
+            .await?;
+        let session = dv_test_session(2);
+        let store_url = datafusion::execution::object_store::ObjectStoreUrl::local_filesystem();
+        let inner = session.runtime_env().object_store(&store_url)?;
+        let store = Arc::new(DvScanCountingStore::new(inner, std::time::Duration::ZERO));
+        session
+            .runtime_env()
+            .register_object_store(store_url.as_ref(), store.clone());
+        session.register_table("dv", provider)?;
+
+        let plan = session
+            .sql("SELECT id FROM dv WHERE id < 3 OR id >= 20000 ORDER BY id")
+            .await?
+            .create_physical_plan()
+            .await?;
+        assert_eq!(parquet_predicate_count(&plan), 1);
+        store.clear_requests();
+        let batches = collect(Arc::clone(&plan), session.task_ctx()).await?;
+        assert_batches_sorted_eq!(
+            [
+                "+-------+",
+                "| id    |",
+                "+-------+",
+                "| 1     |",
+                "| 20000 |",
+                "| 20001 |",
+                "| 20002 |",
+                "+-------+",
+            ],
+            &batches
+        );
+        assert_eq!(metric_sum(&plan, "row_groups_pruned_statistics"), 1);
+        let ranges = store.requested_ranges("part-0.parquet");
+        assert!(
+            ranges
+                .iter()
+                .all(|range| range.end <= middle_range.start || range.start >= middle_range.end),
+            "pruned row-group bytes {middle_range:?} were requested in {ranges:?}"
+        );
+
+        let optimized_bytes = store.requested_bytes();
+        let optimized_gets = store.request_count("GET", "part-0.parquet");
+        let baseline_session = dv_test_session(1);
+        {
+            let state = baseline_session.state_ref();
+            let mut state = state.write();
+            let options = state.config_mut().options_mut();
+            options.execution.parquet.pushdown_filters = false;
+            options.execution.parquet.pruning = false;
+            options.execution.parquet.enable_page_index = false;
+        }
+        let store_url = datafusion::execution::object_store::ObjectStoreUrl::local_filesystem();
+        let baseline_inner = baseline_session.runtime_env().object_store(&store_url)?;
+        let baseline_store = Arc::new(DvScanCountingStore::new(
+            baseline_inner,
+            std::time::Duration::ZERO,
+        ));
+        baseline_session
+            .runtime_env()
+            .register_object_store(store_url.as_ref(), baseline_store.clone());
+        let baseline_provider = table
+            .table_provider()
+            .with_file_paths(["part-0.parquet"])
+            .await?;
+        baseline_session.register_table("dv", baseline_provider)?;
+        let baseline_plan = baseline_session
+            .sql("SELECT id FROM dv WHERE id < 3 OR id >= 20000 ORDER BY id")
+            .await?
+            .create_physical_plan()
+            .await?;
+        baseline_store.clear_requests();
+        let baseline_batches = collect(baseline_plan, baseline_session.task_ctx()).await?;
+        assert_batches_sorted_eq!(
+            [
+                "+-------+",
+                "| id    |",
+                "+-------+",
+                "| 1     |",
+                "| 20000 |",
+                "| 20001 |",
+                "| 20002 |",
+                "+-------+",
+            ],
+            &baseline_batches
+        );
+        let baseline_ranges = baseline_store.requested_ranges("part-0.parquet");
+        assert!(
+            baseline_ranges
+                .iter()
+                .any(|range| range.start < middle_range.end && range.end > middle_range.start),
+            "withheld pruning must fetch middle row-group bytes"
+        );
+        assert!(
+            optimized_bytes < baseline_store.requested_bytes(),
+            "pruning should fetch fewer bytes: optimized={optimized_bytes}, baseline={}",
+            baseline_store.requested_bytes()
+        );
+        assert!(
+            optimized_gets <= baseline_store.request_count("GET", "part-0.parquet") + 2,
+            "page-index metadata must not cause unbounded GET amplification"
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_dv_page_pruning_preserves_absolute_positions() -> TestResult {
+        let fixture = physical_dv_fixture_with_page_indexes()?;
+        let table =
+            crate::open_table(url::Url::from_directory_path(fixture.path()).unwrap()).await?;
+        let provider = table
+            .table_provider()
+            .with_file_paths(["part-0.parquet"])
+            .await?;
+        let session = dv_test_session(2);
+        session.register_table("dv", provider)?;
+
+        let plan = session
+            .sql("SELECT id FROM dv WHERE id >= 6 ORDER BY id")
+            .await?
+            .create_physical_plan()
+            .await?;
+        assert_eq!(parquet_predicate_count(&plan), 1);
+        let batches = collect(Arc::clone(&plan), session.task_ctx()).await?;
+        assert_batches_sorted_eq!(
+            [
+                "+----+", "| id |", "+----+", "| 6  |", "| 7  |", "| 8  |", "| 9  |", "| 10 |",
+                "| 11 |", "+----+",
+            ],
+            &batches
+        );
+        assert_eq!(metric_sum(&plan, "row_groups_pruned_statistics"), 0);
+        assert!(
+            metric_sum(&plan, "page_index_rows_pruned") >= 6,
+            "page indexes should prune the first two pages"
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_dv_page_indexes_can_prune_an_empty_selection() -> TestResult {
+        let fixture = physical_dv_fixture_with_page_index_gap()?;
+        let table =
+            crate::open_table(url::Url::from_directory_path(fixture.path()).unwrap()).await?;
+        let provider = table
+            .table_provider()
+            .with_file_paths(["part-0.parquet"])
+            .await?;
+        let session = dv_test_session(2);
+        session.register_table("dv", provider)?;
+
+        let plan = session
+            .sql("SELECT id FROM dv WHERE id BETWEEN 50 AND 60")
+            .await?
+            .create_physical_plan()
+            .await?;
+        assert_eq!(parquet_predicate_count(&plan), 1);
+        let batches = collect(Arc::clone(&plan), session.task_ctx()).await?;
+        assert_eq!(batches.iter().map(RecordBatch::num_rows).sum::<usize>(), 0);
+        assert_eq!(metric_sum(&plan, "row_groups_pruned_statistics"), 0);
+        assert_eq!(
+            metric_sum(&plan, "page_index_rows_pruned"),
+            6,
+            "page indexes must prune both pages while row-group statistics keep the group"
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_dv_loading_stops_after_first_error() -> TestResult {
+        let fixture = physical_dv_fixture_many(64)?;
+        let table =
+            crate::open_table(url::Url::from_directory_path(fixture.path()).unwrap()).await?;
+        let provider = table.table_provider().build().await?;
+        let session = dv_test_session(4);
+        let store_url = datafusion::execution::object_store::ObjectStoreUrl::local_filesystem();
+        let inner = session.runtime_env().object_store(&store_url)?;
+        let store = Arc::new(DvScanCountingStore::failing_first_dv(inner));
+        session
+            .runtime_env()
+            .register_object_store(store_url.as_ref(), store.clone());
+
+        assert!(
+            provider
+                .scan(&session.state(), None, &[], None)
+                .await
+                .is_err()
+        );
+        let attempted = store.dv_get_count();
+        assert!(attempted > 0);
+        assert!(
+            attempted <= 16,
+            "queued loads must stop after the first error, attempted {attempted} of 64"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn test_dv_loading_channel_pressure_completes() -> TestResult {
+        let fixture = physical_dv_fixture_many(256)?;
+        let table_path = fixture.path().to_path_buf();
+        let completed = std::thread::spawn(move || {
+            let runtime = tokio::runtime::Builder::new_multi_thread()
+                .worker_threads(2)
+                .max_blocking_threads(4)
+                .enable_all()
+                .build()
+                .expect("pressure test runtime must build");
+            let result = runtime.block_on(async move {
+                tokio::time::timeout(std::time::Duration::from_secs(10), async move {
+                    let table =
+                        crate::open_table(url::Url::from_directory_path(&table_path).unwrap())
+                            .await?;
+                    let provider = table.table_provider().build().await?;
+                    let session = dv_test_session(4);
+                    let store_url =
+                        datafusion::execution::object_store::ObjectStoreUrl::local_filesystem();
+                    let inner = session.runtime_env().object_store(&store_url)?;
+                    let store = Arc::new(DvScanCountingStore::new(
+                        inner,
+                        std::time::Duration::from_millis(10),
+                    ));
+                    session
+                        .runtime_env()
+                        .register_object_store(store_url.as_ref(), store.clone());
+                    let vectors = provider.deletion_vectors(&session.state()).await?;
+                    assert_eq!(vectors.len(), 256);
+                    for index in 0..256 {
+                        let suffix = format!("/part-{index}.parquet");
+                        let vector = vectors
+                            .iter()
+                            .find(|vector| vector.filepath.ends_with(&suffix))
+                            .unwrap_or_else(|| panic!("missing DV for {suffix}"));
+                        assert_eq!(vector.keep_mask.len(), 6);
+                        for position in 0..6 {
+                            assert_eq!(
+                                vector.keep_mask[position],
+                                position != index % 6,
+                                "wrong mask for {suffix} at row {position}"
+                            );
+                        }
+                    }
+                    Ok::<_, Box<dyn std::error::Error + Send + Sync>>(store.dv_max_in_flight())
+                })
+                .await
+            });
+            runtime.shutdown_timeout(std::time::Duration::from_secs(1));
+            matches!(result, Ok(Ok(max_in_flight)) if max_in_flight > 2)
+        })
+        .join()
+        .expect("pressure test thread must not panic");
+        assert!(
+            completed,
+            "DV planning stalled under bounded channel pressure"
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_dv_parallel_scan_matches_single_partition_baseline() -> TestResult {
+        let fixture = physical_dv_fixture_with_prunable_non_dv_file()?;
+        let table =
+            crate::open_table(url::Url::from_directory_path(fixture.path()).unwrap()).await?;
+        let baseline = query_ids(&table, 1, "SELECT id FROM dv ORDER BY id", false).await?;
+        assert_eq!(baseline, vec![1, 3, 5, 6, 7, 7, 7, 7, 8, 9, 10, 11]);
+
+        let cases = [
+            (
+                "SELECT id FROM dv WHERE id >= 3 ORDER BY id",
+                baseline
+                    .iter()
+                    .copied()
+                    .filter(|id| *id >= 3)
+                    .collect::<Vec<_>>(),
+            ),
+            (
+                "SELECT id FROM dv WHERE id < 3 OR id >= 6 ORDER BY id",
+                baseline
+                    .iter()
+                    .copied()
+                    .filter(|id| *id < 3 || *id >= 6)
+                    .collect::<Vec<_>>(),
+            ),
+            ("SELECT id FROM dv WHERE id > 100 ORDER BY id", Vec::new()),
+            (
+                "SELECT id FROM dv ORDER BY id LIMIT 4",
+                baseline.iter().copied().take(4).collect::<Vec<_>>(),
+            ),
+        ];
+        for (sql, expected) in &cases {
+            assert_eq!(
+                query_ids(&table, 1, sql, false).await?,
+                *expected,
+                "withheld-predicate baseline mismatch: {sql}"
+            );
+            for target_partitions in [1, 2, 4] {
+                assert_eq!(
+                    query_ids(&table, target_partitions, sql, true).await?,
+                    *expected,
+                    "query mismatch at target_partitions={target_partitions}: {sql}"
+                );
+            }
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_dv_plain_limit_never_emits_deleted_rows() -> TestResult {
+        let fixture = physical_dv_fixture_with_prunable_non_dv_file()?;
+        let table =
+            crate::open_table(url::Url::from_directory_path(fixture.path()).unwrap()).await?;
+        for target_partitions in [1, 2, 4] {
+            let ids =
+                query_ids(&table, target_partitions, "SELECT id FROM dv LIMIT 4", true).await?;
+            assert_eq!(ids.len(), 4);
+            assert!(
+                ids.iter().all(|id| ![0, 2, 4].contains(id)),
+                "deleted row escaped at target_partitions={target_partitions}: {ids:?}"
+            );
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_dv_absolute_positions_survive_first_and_middle_group_pruning() -> TestResult {
+        let fixture = physical_dv_fixture_with_three_row_groups()?;
+        replace_fixture_dv(&fixture, [7])?;
+        let table =
+            crate::open_table(url::Url::from_directory_path(fixture.path()).unwrap()).await?;
+        let provider = table
+            .table_provider()
+            .with_file_paths(["part-0.parquet"])
+            .await?;
+        let session = dv_test_session(2);
+        session.register_table("dv", provider)?;
+
+        for (sql, expected) in [
+            (
+                "SELECT id FROM dv WHERE id >= 3 ORDER BY id",
+                &[3, 4, 5, 6, 8][..],
+            ),
+            (
+                "SELECT id FROM dv WHERE id < 3 OR id >= 6 ORDER BY id",
+                &[0, 1, 2, 6, 8][..],
+            ),
+        ] {
+            let plan = session.sql(sql).await?.create_physical_plan().await?;
+            assert_eq!(parquet_predicate_count(&plan), 1);
+            let batches = collect(Arc::clone(&plan), session.task_ctx()).await?;
+            let ids = batches
+                .iter()
+                .flat_map(|batch| {
+                    batch
+                        .column(0)
+                        .as_primitive::<arrow::datatypes::Int64Type>()
+                        .values()
+                        .iter()
+                        .copied()
+                })
+                .collect::<Vec<_>>();
+            assert_eq!(ids, expected, "absolute-position mismatch for {sql}");
+            assert_eq!(metric_sum(&plan, "row_groups_pruned_statistics"), 1);
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_dv_can_delete_every_row_of_a_row_group() -> TestResult {
+        let fixture = physical_dv_fixture_with_three_row_groups()?;
+        replace_fixture_dv(&fixture, [3, 4, 5])?;
+        let table =
+            crate::open_table(url::Url::from_directory_path(fixture.path()).unwrap()).await?;
+        let provider = table
+            .table_provider()
+            .with_file_paths(["part-0.parquet"])
+            .await?;
+        let session = dv_test_session(2);
+        session.register_table("dv", provider)?;
+        let plan = session
+            .sql("SELECT id FROM dv WHERE id >= 3 ORDER BY id")
+            .await?
+            .create_physical_plan()
+            .await?;
+        let batches = collect(Arc::clone(&plan), session.task_ctx()).await?;
+        assert_batches_sorted_eq!(
+            [
+                "+----+", "| id |", "+----+", "| 6  |", "| 7  |", "| 8  |", "+----+"
+            ],
+            &batches
+        );
+        assert_eq!(metric_sum(&plan, "row_groups_pruned_statistics"), 1);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_inline_dv_scan() -> TestResult {
+        let fixture = physical_inline_dv_fixture()?;
+        let table =
+            crate::open_table(url::Url::from_directory_path(fixture.path()).unwrap()).await?;
+        let provider = table
+            .table_provider()
+            .with_file_paths(["part-0.parquet"])
+            .await?;
+        let session = dv_test_session(2);
+        session.register_table("dv", provider)?;
+        let plan = session
+            .sql("SELECT COUNT(*) AS count FROM dv WHERE id >= 20")
+            .await?
+            .create_physical_plan()
+            .await?;
+        assert_eq!(parquet_predicate_count(&plan), 1);
+        let batches = collect(Arc::clone(&plan), session.task_ctx()).await?;
+        assert_batches_sorted_eq!(
+            [
+                "+-------+",
+                "| count |",
+                "+-------+",
+                "| 9     |",
+                "+-------+"
+            ],
+            &batches
+        );
+        assert_eq!(metric_sum(&plan, "row_groups_pruned_statistics"), 2);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_column_mapped_dv_scan_prunes_by_logical_name() -> TestResult {
+        let fixture = physical_column_mapped_dv_fixture()?;
+        let table =
+            crate::open_table(url::Url::from_directory_path(fixture.path()).unwrap()).await?;
+        let provider = table.table_provider().await?;
+        let session = dv_test_session(2);
+        session.register_table("dv", provider)?;
+        let plan = session
+            .sql("SELECT id FROM dv WHERE id >= 3 ORDER BY id")
+            .await?
+            .create_physical_plan()
+            .await?;
+        assert_eq!(parquet_predicate_count(&plan), 1);
+        let batches = collect(Arc::clone(&plan), session.task_ctx()).await?;
+        assert_batches_sorted_eq!(
+            [
+                "+----+", "| id |", "+----+", "| 3  |", "| 5  |", "| 6  |", "| 7  |", "| 8  |",
+                "+----+",
+            ],
+            &batches
+        );
+        assert_eq!(metric_sum(&plan, "row_groups_pruned_statistics"), 1);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_retained_row_indexes_count_rows_emitted_after_pruning() -> TestResult {
+        let fixture = physical_dv_fixture_with_three_row_groups()?;
+        let table =
+            crate::open_table(url::Url::from_directory_path(fixture.path()).unwrap()).await?;
+        let provider = table
+            .table_provider()
+            .with_file_paths(["part-0.parquet"])
+            .with_row_index_column("row_ordinal")
+            .await?;
+        let session = dv_test_session(2);
+        session.register_table("dv", provider)?;
+        let batches = session
+            .sql("SELECT id, row_ordinal FROM dv WHERE id >= 3 ORDER BY id")
+            .await?
+            .collect()
+            .await?;
+        assert_batches_sorted_eq!(
+            [
+                "+----+-------------+",
+                "| id | row_ordinal |",
+                "+----+-------------+",
+                "| 3  | 1           |",
+                "| 5  | 2           |",
+                "| 6  | 3           |",
+                "| 7  | 4           |",
+                "| 8  | 5           |",
+                "+----+-------------+",
+            ],
+            &batches
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_dv_prunes_all_row_groups_across_target_partitions() -> TestResult {
+        let fixture = physical_dv_fixture_with_three_row_groups_without_stats()?;
+        let table =
+            crate::open_table(url::Url::from_directory_path(fixture.path()).unwrap()).await?;
+        let provider = table
+            .table_provider()
+            .with_file_paths(["part-0.parquet"])
+            .await?;
+
+        for target_partitions in [1, 2, 4] {
+            let session = dv_test_session(target_partitions);
+            session.register_table("dv", Arc::clone(&provider))?;
+            let plan = session
+                .sql("SELECT id FROM dv WHERE id > 100 ORDER BY id")
+                .await?
+                .create_physical_plan()
+                .await?;
+            assert_eq!(parquet_predicate_count(&plan), 1);
+            let batches = collect(Arc::clone(&plan), session.task_ctx()).await?;
+            assert_eq!(batches.iter().map(RecordBatch::num_rows).sum::<usize>(), 0);
+            assert_eq!(
+                metric_sum(&plan, "row_groups_pruned_statistics"),
+                3,
+                "all DV row groups must be pruned at target_partitions={target_partitions}"
+            );
+        }
+        Ok(())
+    }
+
     #[tokio::test]
     async fn test_dv_scan_rejects_reserved_file_column_name() -> TestResult {
         let fixture = physical_dv_fixture()?;
@@ -2801,7 +4209,8 @@ mod tests {
             .await?;
         assert_batches_sorted_eq!(
             [
-                "+----+", "| id |", "+----+", "| 1  |", "| 3  |", "| 5  |", "+----+",
+                "+----+", "| id |", "+----+", "| 1  |", "| 3  |", "| 5  |", "| 6  |", "| 7  |",
+                "| 8  |", "+----+",
             ],
             &with_dv_batches
         );
@@ -2809,8 +4218,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_mixed_dv_and_non_dv_files_disable_parquet_predicate_conservatively() -> TestResult
-    {
+    async fn test_mixed_dv_and_non_dv_files_keep_parquet_predicates() -> TestResult {
         let fixture = physical_dv_fixture_with_prunable_non_dv_file()?;
         let table =
             crate::open_table(url::Url::from_directory_path(fixture.path()).unwrap()).await?;
@@ -2830,17 +4238,17 @@ mod tests {
             .await?
             .create_physical_plan()
             .await?;
-        assert_eq!(parquet_predicate_count(&plan), 0);
+        assert_eq!(parquet_predicate_count(&plan), 2);
         let batches = collect(Arc::clone(&plan), session.task_ctx()).await?;
         assert_batches_sorted_eq!(
             [
-                "+----+", "| id |", "+----+", "| 1  |", "| 3  |", "| 5  |", "| 9  |", "| 10 |",
-                "| 11 |", "+----+",
+                "+----+", "| id |", "+----+", "| 1  |", "| 3  |", "| 5  |", "| 6  |", "| 8  |",
+                "| 9  |", "| 10 |", "| 11 |", "+----+",
             ],
             &batches
         );
-        assert_eq!(metric_sum(&plan, "row_groups_pruned_statistics"), 0);
-        assert_eq!(metric_sum(&plan, "pushdown_rows_pruned"), 0);
+        assert_eq!(metric_sum(&plan, "row_groups_pruned_statistics"), 1);
+        assert_eq!(metric_sum(&plan, "pushdown_rows_pruned"), 1);
         Ok(())
     }
 
@@ -4062,6 +5470,68 @@ mod tests {
             .unwrap();
         let batches = datafusion::physical_plan::collect(scan, session.task_ctx()).await?;
         assert_eq!(batches.iter().map(RecordBatch::num_rows).sum::<usize>(), 0);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_dv_scan_rejects_repartition_anywhere_in_child() -> TestResult {
+        let table = open_fs_path(DV_TABLE_PATH);
+        let provider = table.table_provider().await?;
+        let session = Arc::new(create_session().into_inner());
+        let scan = provider.scan(&session.state(), None, &[], None).await?;
+        let exec = scan
+            .downcast_ref::<DeltaScanExec>()
+            .expect("planner must return DeltaScanExec");
+
+        let guarded = Arc::new(rebase::RebaseCoverageExec::new(Arc::clone(&exec.input)))
+            as Arc<dyn ExecutionPlan>;
+        let above_guard = Arc::new(RepartitionExec::try_new(
+            guarded,
+            Partitioning::RoundRobinBatch(2),
+        )?) as Arc<dyn ExecutionPlan>;
+
+        let below_guard = Arc::new(RepartitionExec::try_new(
+            Arc::clone(&exec.input),
+            Partitioning::RoundRobinBatch(2),
+        )?) as Arc<dyn ExecutionPlan>;
+        let below_guard =
+            Arc::new(rebase::RebaseCoverageExec::new(below_guard)) as Arc<dyn ExecutionPlan>;
+
+        for (position, input) in [
+            ("above the coverage guard", above_guard),
+            ("below the coverage guard", below_guard),
+        ] {
+            // Model an optimizer that mutates the child without calling replace_children. The
+            // final execution-time validation must still reject the unsafe topology.
+            let final_plan = exec.with_new_input_same_properties(Arc::clone(&input));
+            let execution_error = match final_plan.execute(0, session.task_ctx()) {
+                Ok(_) => panic!("a repartition {position} reached execution"),
+                Err(error) => error,
+            };
+            assert!(
+                execution_error
+                    .to_string()
+                    .contains("contains RepartitionExec"),
+                "final-plan validation missed a repartition {position}: {execution_error}"
+            );
+            assert!(final_plan.dv_child_topology_validation.get().is_some());
+            let repeated_error = match final_plan.execute(0, session.task_ctx()) {
+                Ok(_) => panic!("the cached invalid topology reached execution"),
+                Err(error) => error,
+            };
+            assert_eq!(repeated_error.to_string(), execution_error.to_string());
+
+            let error = Arc::new(exec.clone())
+                .replace_children(
+                    vec![input],
+                    ReplaceChildrenOptions::new(ChildrenPropertiesMode::Recompute),
+                )
+                .unwrap_err();
+            assert!(
+                error.to_string().contains("contains RepartitionExec"),
+                "a repartition {position} must be rejected: {error}"
+            );
+        }
         Ok(())
     }
 }

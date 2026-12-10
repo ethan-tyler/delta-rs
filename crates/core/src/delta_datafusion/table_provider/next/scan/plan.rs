@@ -1527,7 +1527,7 @@ mod tests {
         );
         let scan_plan = KernelScanPlan::try_new(
             snapshot,
-            Some(&vec![4]),
+            Some(&[4]),
             &[filter],
             &DeltaScanConfig::default(),
             None,

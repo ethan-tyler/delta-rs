@@ -630,7 +630,7 @@ mod df_tests {
         let table_uri =
             url::Url::from_directory_path(std::fs::canonicalize(table_path).unwrap()).unwrap();
         let table = crate::open_table(table_uri).await?;
-        let file_stats = table.snapshot().unwrap().snapshot.log_data();
+        let _file_stats = table.snapshot().unwrap().snapshot.log_data();
         Ok(())
     }
 

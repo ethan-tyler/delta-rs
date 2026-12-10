@@ -1000,7 +1000,7 @@ mod tests {
         let session = Arc::new(create_session().into_inner());
         let part_idx = provider.schema().index_of("part")?;
         let scan = provider
-            .scan(&session.state(), Some(&vec![part_idx]), &[], None)
+            .scan(&session.state(), Some(&[part_idx]), &[], None)
             .await?;
         let mut exec = scan
             .downcast_ref::<DeltaScanMetaExec>()
@@ -1097,7 +1097,7 @@ mod tests {
         let session = Arc::new(create_session().into_inner());
         let part_idx = provider.schema().index_of("part")?;
         let scan = provider
-            .scan(&session.state(), Some(&vec![part_idx]), &[], None)
+            .scan(&session.state(), Some(&[part_idx]), &[], None)
             .await?;
         let exec = scan
             .downcast_ref::<DeltaScanMetaExec>()
@@ -1188,7 +1188,7 @@ mod tests {
         let session = SessionContext::new_with_config(SessionConfig::new().with_batch_size(3));
         let part_idx = provider.schema().index_of("part")?;
         let scan = provider
-            .scan(&session.state(), Some(&vec![part_idx]), &[], None)
+            .scan(&session.state(), Some(&[part_idx]), &[], None)
             .await?;
         let exec = scan.downcast_ref::<DeltaScanMetaExec>().unwrap();
         assert_eq!(exec.input[0].len(), 4);
@@ -1251,7 +1251,7 @@ mod tests {
         let scan = provider
             .scan(
                 &session.state(),
-                Some(&vec![]),
+                Some(&[]),
                 &[col("letter").eq(lit("b"))],
                 None,
             )
@@ -1304,7 +1304,7 @@ mod tests {
         let scan = provider
             .scan(
                 &session.state(),
-                Some(&vec![idx]),
+                Some(&[idx]),
                 &[col("letter").eq(lit("b"))],
                 None,
             )
@@ -1405,7 +1405,7 @@ mod tests {
         let scan = provider
             .scan(
                 &session.state(),
-                Some(&vec![data_idx, file_id_idx]),
+                Some(&[data_idx, file_id_idx]),
                 &[col("letter").eq(lit("b"))],
                 None,
             )
@@ -1436,7 +1436,7 @@ mod tests {
         let data_idx = provider.schema().index_of("data").unwrap();
 
         let scan = provider
-            .scan(&session.state(), Some(&vec![data_idx]), &[], None)
+            .scan(&session.state(), Some(&[data_idx]), &[], None)
             .await?;
         let downcast = scan.downcast_ref::<DeltaScanMetaExec>();
         assert!(downcast.is_some());

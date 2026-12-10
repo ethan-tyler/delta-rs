@@ -36,10 +36,41 @@ use crate::{
     DeltaResult, DeltaTableError,
     delta_datafusion::{DeltaScanConfig, engine::to_datafusion_scalar},
     kernel::{
-        LogicalFileView, ReceiverStreamBuilder, Scan, StatsProjection, StructDataExt,
-        parse_stats_column_with_schema,
+        LogicalFileView, Scan, StatsProjection, StructDataExt, parse_stats_column_with_schema,
     },
 };
+
+// Eight loaders preserve useful overlap for high-latency DV reads while putting a small,
+// fixed cap on dedicated threads. This stays above the four-loader concurrency floor without
+// letting loader count grow with the number of files.
+const MAX_CONCURRENT_DV_LOADS: usize = 8;
+
+struct CancelDvLoadsOnDrop {
+    cancelled: Arc<std::sync::atomic::AtomicBool>,
+    armed: bool,
+}
+
+impl CancelDvLoadsOnDrop {
+    fn new(cancelled: Arc<std::sync::atomic::AtomicBool>) -> Self {
+        Self {
+            cancelled,
+            armed: true,
+        }
+    }
+
+    fn disarm(&mut self) {
+        self.armed = false;
+    }
+}
+
+impl Drop for CancelDvLoadsOnDrop {
+    fn drop(&mut self) {
+        if self.armed {
+            self.cancelled
+                .store(true, std::sync::atomic::Ordering::Release);
+        }
+    }
+}
 
 #[derive(Debug)]
 pub(crate) struct ReplayStats {
@@ -77,7 +108,7 @@ pin_project! {
 
         file_selection: Option<&'a HashSet<String>>,
 
-        pub(crate) dv_stream: ReceiverStreamBuilder<(Url, Option<Vec<bool>>, Option<u64>, i64)>,
+        dv_loads: Vec<DvLoad>,
 
         #[pin]
         stream: S,
@@ -96,7 +127,7 @@ impl<'a, S> ScanFileStream<'a, S> {
         let table_root = scan.table_root().clone();
         Self {
             metrics: ReplayStats::new(),
-            dv_stream: ReceiverStreamBuilder::new(100),
+            dv_loads: Vec::new(),
             engine,
             dv_table_root: dv_table_root.unwrap_or_else(|| table_root.clone()),
             table_root,
@@ -106,6 +137,103 @@ impl<'a, S> ScanFileStream<'a, S> {
             file_selection,
         }
     }
+
+    pub(crate) async fn load_deletion_vectors(
+        &mut self,
+    ) -> DeltaResult<Vec<(Url, Option<Vec<bool>>, Option<u64>, i64)>> {
+        let loads = Arc::new(std::mem::take(&mut self.dv_loads));
+        if loads.is_empty() {
+            return Ok(Vec::new());
+        }
+
+        let worker_count = loads.len().min(MAX_CONCURRENT_DV_LOADS);
+        let cursor = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let cancelled = Arc::new(std::sync::atomic::AtomicBool::new(false));
+
+        // The synchronous storage bridge can delegate I/O to the runtime's blocking pool.
+        // Dedicated workers keep that pool free while outer DV loads wait for storage. A shared
+        // cursor lets any free worker take the next DV instead of waiting behind a slow static
+        // queue.
+        let (tx, mut rx) = tokio::sync::mpsc::channel(worker_count);
+        let mut workers = Vec::with_capacity(worker_count);
+        for _ in 0..worker_count {
+            let engine = Arc::clone(&self.engine);
+            let table_root = self.dv_table_root.clone();
+            let loads = Arc::clone(&loads);
+            let cursor = Arc::clone(&cursor);
+            let cancelled = Arc::clone(&cancelled);
+            let tx = tx.clone();
+            let worker = std::thread::Builder::new()
+                .name("deletion-vector-loader".into())
+                .spawn(move || {
+                    // A panic skips the ordinary error path. Cancel the shared queue while
+                    // unwinding so the other workers do not continue loading every DV.
+                    let mut cancel_on_drop = CancelDvLoadsOnDrop::new(Arc::clone(&cancelled));
+                    loop {
+                        if cancelled.load(std::sync::atomic::Ordering::Acquire) {
+                            break;
+                        }
+                        let index = cursor.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+                        let Some(load) = loads.get(index) else {
+                            break;
+                        };
+                        let result = load
+                            .dv_info
+                            .get_selection_vector(engine.as_ref(), &table_root)
+                            .map(|selection| {
+                                (
+                                    load.file_url.clone(),
+                                    selection,
+                                    load.num_records,
+                                    load.cardinality,
+                                )
+                            })
+                            .map_err(DeltaTableError::from);
+                        let failed = result.is_err();
+                        if failed {
+                            cancelled.store(true, std::sync::atomic::Ordering::Release);
+                        }
+                        if tx.blocking_send(result).is_err() || failed {
+                            break;
+                        }
+                    }
+                    cancel_on_drop.disarm();
+                })
+                .map_err(|err| {
+                    DeltaTableError::generic(format!(
+                        "failed to start deletion vector loader: {err}"
+                    ))
+                })?;
+            workers.push(worker);
+        }
+        drop(tx);
+
+        let mut loaded = Vec::new();
+        let mut first_error = None;
+        while let Some(result) = rx.recv().await {
+            match result {
+                Ok(result) => loaded.push(result),
+                Err(err) if first_error.is_none() => first_error = Some(err),
+                Err(_) => {}
+            }
+        }
+        for worker in workers {
+            if worker.join().is_err() && first_error.is_none() {
+                first_error = Some(DeltaTableError::generic("deletion vector loader panicked"));
+            }
+        }
+        match first_error {
+            Some(err) => Err(err),
+            None => Ok(loaded),
+        }
+    }
+}
+
+struct DvLoad {
+    file_url: Url,
+    dv_info: DvInfo,
+    num_records: Option<u64>,
+    cardinality: i64,
 }
 
 impl<'a, S> Stream for ScanFileStream<'a, S>
@@ -149,10 +277,9 @@ where
                     )))));
                 }
 
-                // Spawn tasks to read the deletion vectors from disk.
+                // Record deletion vectors for bounded loading after scan metadata replay.
                 for (index, file) in ctx.files.iter().enumerate() {
                     if file.dv_info.has_vector() {
-                        let engine = this.engine.clone();
                         let dv_info = file.dv_info.clone();
                         let file_url = file.meta.location.clone();
                         // Kernel's visitor reads JSON stats. Recover counts from structured stats.
@@ -170,15 +297,12 @@ where
                                 super::super::redact_url_for_error(&file_url)
                             )))));
                         };
-                        let table_root = this.dv_table_root.clone();
-                        let tx = this.dv_stream.tx();
-
-                        let load_dv = move || {
-                            let dv = dv_info.get_selection_vector(engine.as_ref(), &table_root)?;
-                            let _ = tx.blocking_send(Ok((file_url, dv, num_records, cardinality)));
-                            Ok(())
-                        };
-                        this.dv_stream.spawn_blocking(load_dv);
+                        this.dv_loads.push(DvLoad {
+                            file_url,
+                            dv_info,
+                            num_records,
+                            cardinality,
+                        });
                     }
                 }
 
@@ -526,7 +650,9 @@ mod tests {
     use url::Url;
 
     use super::super::plan::KernelScanPlan;
-    use super::{ScanContext, ScanFileContext, ScanFileStream, visit_scan_file};
+    use super::{
+        CancelDvLoadsOnDrop, ScanContext, ScanFileContext, ScanFileStream, visit_scan_file,
+    };
     use crate::DeltaResult;
     use crate::delta_datafusion::{
         DeltaScanConfig, engine::DataFusionEngine, session::create_session,
@@ -564,6 +690,20 @@ mod tests {
             ctx.files[0].meta.location.as_str(),
             "file:///tmp/delta/part-000.parquet"
         );
+    }
+
+    #[test]
+    fn test_panicking_dv_loader_cancels_other_workers() {
+        let cancelled = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let worker_cancelled = Arc::clone(&cancelled);
+        let panic = std::thread::spawn(move || {
+            let _cancel_on_drop = CancelDvLoadsOnDrop::new(worker_cancelled);
+            panic!("injected DV loader panic");
+        })
+        .join();
+
+        assert!(panic.is_err());
+        assert!(cancelled.load(std::sync::atomic::Ordering::Acquire));
     }
 
     /// Replays `table_with_column_mapping` (2 files: 4 and 1 rows), applying `edit` to each batch.

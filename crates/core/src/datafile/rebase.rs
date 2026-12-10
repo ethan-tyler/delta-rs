@@ -1247,6 +1247,10 @@ mod datafusion_layer {
     use parquet::{
         arrow::{arrow_reader::ArrowReaderOptions, async_reader::AsyncFileReader},
         errors::ParquetError,
+        file::{
+            metadata::{ColumnChunkMetaDataBuilder, page_index::PageIndexProvider},
+            page_index::{column_index::ColumnIndexMetaData, offset_index::OffsetIndexMetaData},
+        },
     };
 
     use super::*;
@@ -2166,6 +2170,136 @@ mod datafusion_layer {
         coverage: Option<Arc<RebaseCoverage>>,
     }
 
+    #[derive(Debug)]
+    struct LegacySafePageIndex {
+        inner: Arc<dyn PageIndexProvider>,
+        temporal_columns: HashSet<usize>,
+        row_group_count: usize,
+        leaf_count: usize,
+    }
+
+    impl PageIndexProvider for LegacySafePageIndex {
+        fn has_offset_indexes(&self) -> bool {
+            self.inner.has_offset_indexes()
+        }
+
+        fn has_column_indexes(&self) -> bool {
+            (0..self.row_group_count).any(|row_group_idx| {
+                (0..self.leaf_count).any(|column_idx| {
+                    !self.temporal_columns.contains(&column_idx)
+                        && self.inner.column_index(row_group_idx, column_idx).is_some()
+                })
+            })
+        }
+
+        fn column_index(
+            &self,
+            row_group_idx: usize,
+            column_idx: usize,
+        ) -> Option<&ColumnIndexMetaData> {
+            (!self.temporal_columns.contains(&column_idx))
+                .then(|| self.inner.column_index(row_group_idx, column_idx))
+                .flatten()
+        }
+
+        fn offset_index(
+            &self,
+            row_group_idx: usize,
+            column_idx: usize,
+        ) -> Option<&OffsetIndexMetaData> {
+            self.inner.offset_index(row_group_idx, column_idx)
+        }
+
+        fn as_any(&self) -> &dyn std::any::Any {
+            self
+        }
+    }
+
+    fn legacy_temporal_column_indexes(
+        physical_arrow_schema: &Schema,
+        parquet_leaf_count: usize,
+        spec: &DateTimeRebaseSpec,
+    ) -> parquet::errors::Result<HashSet<usize>> {
+        let mut paths = Vec::new();
+        collect_schema_leaf_paths(physical_arrow_schema, &mut paths);
+        if paths.len() != parquet_leaf_count {
+            return Err(ParquetError::General(format!(
+                "Parquet physical schema has {parquet_leaf_count} leaves but its Arrow schema has \
+                 {} while disabling LEGACY temporal pruning",
+                paths.len()
+            )));
+        }
+        Ok(paths
+            .iter()
+            .enumerate()
+            .filter_map(|(index, path)| spec.path_has_legacy_descendant(path).then_some(index))
+            .collect())
+    }
+
+    /// Hide only the raw temporal pruning metadata of a LEGACY file whose decoded batches are
+    /// converted by its DV scan stream. Non-temporal columns and every unmarked/CORRECTED file
+    /// keep their original row-group, page-index and bloom-filter pruning metadata. `None` means
+    /// the original metadata can be reused without an intermediate clone.
+    fn without_legacy_temporal_pruning(
+        metadata: &ParquetMetaData,
+        spec: &DateTimeRebaseSpec,
+    ) -> parquet::errors::Result<Option<ParquetMetaData>> {
+        let schema_descr = metadata.file_metadata().schema_descr();
+        let physical_arrow_schema =
+            parquet_to_arrow_schema(schema_descr, metadata.file_metadata().key_value_metadata())?;
+        let temporal_columns = legacy_temporal_column_indexes(
+            &physical_arrow_schema,
+            schema_descr.columns().len(),
+            spec,
+        )?;
+        if temporal_columns.is_empty() {
+            return Ok(None);
+        }
+
+        let mut builder = ParquetMetaDataBuilder::new_from_metadata(metadata.clone());
+        let mut row_groups = builder.take_row_groups();
+        for row_group in &mut row_groups {
+            for &column_idx in &temporal_columns {
+                let column = row_group.column(column_idx).clone();
+                row_group.columns_mut()[column_idx] = ColumnChunkMetaDataBuilder::from(column)
+                    .clear_statistics()
+                    .set_column_index_offset(None)
+                    .set_column_index_length(None)
+                    .set_bloom_filter_offset(None)
+                    .set_bloom_filter_length(None)
+                    .build()?;
+            }
+        }
+        let page_index = builder.take_page_index().map(|inner| {
+            Arc::new(LegacySafePageIndex {
+                inner,
+                temporal_columns,
+                row_group_count: row_groups.len(),
+                leaf_count: schema_descr.columns().len(),
+            }) as Arc<dyn PageIndexProvider>
+        });
+        Ok(Some(
+            builder
+                .set_row_groups(row_groups)
+                .set_page_index(page_index)
+                .build(),
+        ))
+    }
+
+    #[cfg(test)]
+    pub(crate) fn without_legacy_temporal_pruning_for_test(
+        metadata: &ParquetMetaData,
+    ) -> DeltaResult<Option<ParquetMetaData>> {
+        let schema = parquet_to_arrow_schema(
+            metadata.file_metadata().schema_descr(),
+            metadata.file_metadata().key_value_metadata(),
+        )?;
+        let Some(spec) = datetime_rebase_mode_without_delta_target(metadata, &schema, None)? else {
+            return Ok(None);
+        };
+        without_legacy_temporal_pruning(metadata, &spec).map_err(DeltaTableError::from)
+    }
+
     impl RebaseAwareAsyncFileReader {
         /// No byte of a LEGACY file's data is served unless somebody has taken responsibility for
         /// converting it. DataFusion creates the file's expression adapter after the footer and
@@ -2257,9 +2391,23 @@ mod datafusion_layer {
                 if !marked {
                     return Ok(metadata);
                 }
-                // Preserve row groups and page indexes while giving the per-file adapter a stable
-                // key for the descriptor-derived rebase spec. Only a marked footer reaches this
-                // metadata rebuild; the cached footer is not mutated.
+                // A DV scan converts after decode, so raw LEGACY temporal footer metadata cannot
+                // prune its rows. Other columns and corrected files retain their metadata.
+                let metadata = match self
+                    .coverage
+                    .as_ref()
+                    .filter(|coverage| coverage.claim == RebaseClaim::Decoded)
+                    .and_then(|coverage| coverage.spec())
+                {
+                    Some(spec) => match without_legacy_temporal_pruning(&metadata, spec)? {
+                        Some(filtered) => Arc::new(filtered),
+                        None => metadata,
+                    },
+                    None => metadata,
+                };
+                // Give the per-file adapter a stable key for the descriptor-derived rebase spec.
+                // Only a marked footer reaches this metadata rebuild; the cached footer is not
+                // mutated.
                 let mut key_values = metadata
                     .file_metadata()
                     .key_value_metadata()
@@ -2284,7 +2432,7 @@ mod datafusion_layer {
     mod tests {
         use std::collections::HashSet;
 
-        use arrow_array::{Date32Array, Int64Array};
+        use arrow_array::{Date32Array, Int32Array, Int64Array};
         use arrow_schema::Field;
         use datafusion::logical_expr::Operator;
         use datafusion::physical_expr::expressions::{BinaryExpr, Column, Literal};
@@ -2295,6 +2443,7 @@ mod datafusion_layer {
             file::{
                 properties::WriterProperties,
                 reader::{FileReader, SerializedFileReader},
+                serialized_reader::ReadOptionsBuilder,
             },
         };
 
@@ -2398,6 +2547,70 @@ mod datafusion_layer {
 
         fn read_schema() -> Arc<Schema> {
             Arc::new(Schema::new(vec![Field::new("d", DataType::Date32, false)]))
+        }
+
+        #[test]
+        fn legacy_temporal_pruning_rejects_leaf_count_mismatch() {
+            let schema = Schema::new(vec![Field::new("d", DataType::Date32, false)]);
+            let error = legacy_temporal_column_indexes(&schema, 2, &date_spec())
+                .expect_err("a mismatched leaf index must not be used");
+            assert!(
+                error
+                    .to_string()
+                    .contains("2 leaves but its Arrow schema has 1"),
+                "{error}"
+            );
+        }
+
+        #[test]
+        fn legacy_safe_page_index_reports_surviving_column_indexes() -> Result<()> {
+            let schema = Arc::new(Schema::new(vec![
+                Field::new("d", DataType::Date32, false),
+                Field::new("id", DataType::Int32, false),
+            ]));
+            let batch = RecordBatch::try_new(
+                Arc::clone(&schema),
+                vec![
+                    Arc::new(Date32Array::from(vec![-719_164, 0])),
+                    Arc::new(Int32Array::from(vec![1, 2])),
+                ],
+            )?;
+            let mut bytes = Vec::new();
+            let mut writer = ArrowWriter::try_new(
+                &mut bytes,
+                schema,
+                Some(WriterProperties::builder().build()),
+            )?;
+            writer.write(&batch)?;
+            writer.close()?;
+
+            let options = ReadOptionsBuilder::new().with_page_index().build();
+            let reader = SerializedFileReader::new_with_options(Bytes::from(bytes), options)?;
+            let metadata = reader.metadata();
+            let page_index = Arc::clone(
+                metadata
+                    .page_index()
+                    .expect("page statistics produce a page index"),
+            );
+
+            let non_temporal_survives = LegacySafePageIndex {
+                inner: Arc::clone(&page_index),
+                temporal_columns: HashSet::from([0]),
+                row_group_count: metadata.num_row_groups(),
+                leaf_count: 2,
+            };
+            assert!(non_temporal_survives.has_column_indexes());
+            assert!(non_temporal_survives.column_index(0, 0).is_none());
+            assert!(non_temporal_survives.column_index(0, 1).is_some());
+
+            let all_hidden = LegacySafePageIndex {
+                inner: page_index,
+                temporal_columns: HashSet::from([0, 1]),
+                row_group_count: metadata.num_row_groups(),
+                leaf_count: 2,
+            };
+            assert!(!all_hidden.has_column_indexes());
+            Ok(())
         }
 
         #[tokio::test]
@@ -3026,6 +3239,7 @@ pub(crate) use datafusion_layer::CoverageTracker;
 #[cfg(all(feature = "datafusion", test))]
 pub(crate) use datafusion_layer::{
     AdapterFault, TRACKED_OPENS, inject_adapter_fault, inject_adapter_fault_once,
+    without_legacy_temporal_pruning_for_test,
 };
 #[cfg(feature = "datafusion")]
 pub(crate) use datafusion_layer::{
@@ -3154,6 +3368,12 @@ mod tests {
     fn footer_decision_matches_spark_rules() -> DeltaResult<()> {
         let key = |key: &str, value: &str| KeyValue::new(key.into(), Some(value.into()));
         let date_leaf = || vec![leaf(&["d"], PhysicalTemporalType::Date)];
+
+        let corrected = [key(SPARK_VERSION_KEY, "4.2.0")];
+        assert!(
+            footer_rebase_policy(&corrected).is_none(),
+            "a CORRECTED Spark footer must not be marked for LEGACY handling"
+        );
 
         assert_eq!(
             datetime_rebase_mode_from_parts(&[key(SPARK_VERSION_KEY, "2.4.8")], None, date_leaf(),)?,

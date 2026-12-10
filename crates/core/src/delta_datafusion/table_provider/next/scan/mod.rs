@@ -26,7 +26,6 @@ use arrow_array::{
 };
 use arrow_cast::{CastOptions, cast_with_options};
 use arrow_schema::{DataType, Field, FieldRef, Schema, SchemaBuilder, SchemaRef};
-use dashmap::DashMap;
 use datafusion::{
     catalog::Session,
     common::{
@@ -46,7 +45,6 @@ use datafusion::{
     physical_expr::{Partitioning, conjunction, expressions::Column},
     physical_plan::{
         ExecutionPlan, PhysicalExpr,
-        coalesce_partitions::CoalescePartitionsExec,
         empty::EmptyExec,
         metrics::{ExecutionPlanMetricsSet, Gauge, MetricBuilder},
         union::UnionExec,
@@ -69,7 +67,7 @@ use deltalake_kernel_executor::io::storage::to_partitioned_file;
 use deltalake_kernel_executor::query::scan::expr_adapter::{
     DeltaPhysicalExprAdapterFactory, relax_schema_nested_nullability,
 };
-use futures::{Stream, StreamExt as _, TryStreamExt as _, future::ready};
+use futures::{Stream, StreamExt as _, TryStreamExt as _};
 use itertools::Itertools as _;
 use object_store::ObjectMeta;
 use parquet::{
@@ -88,7 +86,7 @@ pub(crate) use self::runtime_filter::RuntimeFileFilter;
 use self::runtime_filter::RuntimeScanFilePruner;
 use super::{FileSelection, ResolvedFileSelection};
 use crate::{
-    DeltaTableError,
+    DeltaResult, DeltaTableError,
     datafile::rebase,
     delta_datafusion::{
         DeltaScanConfig,
@@ -276,9 +274,7 @@ pub(super) async fn execution_plan(
 
 /// Load deletion-vector keep masks for the selected files.
 ///
-/// Drain [`ScanFileStream`] to start the DV loading tasks, then collect their
-/// results through [`ReceiverStreamBuilder::build`]. A successful collection
-/// waits for all DV tasks to finish.
+/// Drain [`ScanFileStream`], then load the selected DVs with bounded concurrency.
 pub(super) async fn replay_deletion_vectors(
     engine: Arc<dyn Engine>,
     scan_plan: &KernelScanPlan,
@@ -297,22 +293,21 @@ pub(super) async fn replay_deletion_vectors(
     );
     while stream.try_next().await?.is_some() {}
 
-    let dv_stream = stream.dv_stream.build();
-    // A DV task must return a keep mask.
-    let dvs: DashMap<_, _> = dv_stream
-        .and_then(|(url, dv, num_records, cardinality)| {
-            ready(match dv {
-                Some(keep_mask) => validate_dv_mask(&keep_mask, num_records, cardinality, &url)
-                    .and_then(|()| normalize_dv_keep_mask_for_api(keep_mask, num_records, &url))
-                    .map(|mask| (url.to_string(), mask))
-                    .map_err(DeltaTableError::from),
-                None => Err(DeltaTableError::generic(
-                    "Invariant violation: DV task spawned for file without deletion vector",
-                )),
-            })
+    // A DV load must return a keep mask.
+    let dvs: HashMap<_, _> = stream
+        .load_deletion_vectors()
+        .await?
+        .into_iter()
+        .map(|(url, dv, num_records, cardinality)| match dv {
+            Some(keep_mask) => validate_dv_mask(&keep_mask, num_records, cardinality, &url)
+                .and_then(|()| normalize_dv_keep_mask_for_api(keep_mask, num_records, &url))
+                .map(|mask| (url.to_string(), mask))
+                .map_err(DeltaTableError::from),
+            None => Err(DeltaTableError::generic(
+                "Invariant violation: DV load returned no selection vector",
+            )),
         })
-        .try_collect()
-        .await?;
+        .collect::<DeltaResult<_>>()?;
 
     let mut vectors: Vec<_> = dvs
         .into_iter()
@@ -458,20 +453,19 @@ async fn replay_files(
         })
         .collect();
 
-    let dv_stream = stream.dv_stream.build();
-    let dvs_by_url: HashMap<_, _> = dv_stream
-        .try_filter_map(|(url, dv, num_records, cardinality)| {
-            ready(match dv {
-                Some(mask) => validate_dv_mask(&mask, num_records, cardinality, &url)
-                    .map(|()| Some((url.to_string(), mask)))
-                    .map_err(DeltaTableError::from),
-                None => Err(DeltaTableError::generic(
-                    "Invariant violation: DV task returned no selection vector",
-                )),
-            })
+    let dvs_by_url: HashMap<_, _> = stream
+        .load_deletion_vectors()
+        .await?
+        .into_iter()
+        .map(|(url, dv, num_records, cardinality)| match dv {
+            Some(mask) => validate_dv_mask(&mask, num_records, cardinality, &url)
+                .map(|()| (url.to_string(), mask))
+                .map_err(DeltaTableError::from),
+            None => Err(DeltaTableError::generic(
+                "Invariant violation: DV load returned no selection vector",
+            )),
         })
-        .try_collect()
-        .await?;
+        .collect::<DeltaResult<_>>()?;
     let dvs = remap_deletion_vectors_to_internal_file_ids(&files, dvs_by_url)?;
 
     let metrics = ExecutionPlanMetricsSet::new();
@@ -834,13 +828,6 @@ async fn get_data_scan_plan(
         },
     )
     .await?;
-    let pq_plan = if has_deletion_vectors && pq_plan.properties().partitioning.partition_count() > 1
-    {
-        Arc::new(CoalescePartitionsExec::new(pq_plan)) as Arc<dyn ExecutionPlan>
-    } else {
-        pq_plan
-    };
-
     let transforms = Arc::new(transforms);
     let public_file_ids = Arc::new(public_file_ids);
     let exec = DeltaScanExec::new(
@@ -1183,15 +1170,22 @@ async fn get_read_plan(
             metadata_size_hint,
         );
 
-        // The per-file adapter sees footer metadata after the normal metadata read and
-        // neutralises only conjuncts that are unsafe for that file's LEGACY leaves.
-        if !has_deletion_vectors && let Some(pred) = predicate {
+        // The predicate is safe with deletion vectors because RowNumber carries absolute
+        // physical positions through row-group and page pruning. For LEGACY DV scans, the
+        // rebase-aware reader removes only unsafe temporal footer metadata per marked file.
+        if let Some(pred) = predicate {
             match state.create_physical_expr(pred.clone(), &parquet_predicate_df_schema) {
                 Ok(physical) => match adapter_factory
                     .create(parquet_predicate_schema.clone(), full_read_schema.clone())
                 {
                     Ok(adapter) => match adapter.rewrite(physical) {
                         Ok(rewritten) => {
+                            // DV values are rebased after decoding. A pushed Parquet row filter
+                            // would see a marked file's raw temporal values before that conversion,
+                            // so leave row filtering to the exact parent FilterExec. Footer pruning
+                            // remains enabled and is made safe per file by the reader.
+                            let pushdown_filters = pushdown_filters
+                                && !(has_deletion_vectors && rebase_datetime_columns);
                             file_source = file_source
                                 .with_predicate(rewritten)
                                 .with_pushdown_filters(pushdown_filters);
@@ -1836,11 +1830,11 @@ mod tests {
     }
 
     fn write_physical_temporal_file(config: PhysicalTemporalFile<'_>) -> TestResult<Vec<u8>> {
-        let adjusted = config
-            .adjusted_micros
-            .is_some()
-            .then_some("REQUIRED INT64 adjusted_ts (TIMESTAMP(MICROS,true));")
-            .unwrap_or_default();
+        let adjusted = if config.adjusted_micros.is_some() {
+            "REQUIRED INT64 adjusted_ts (TIMESTAMP(MICROS,true));"
+        } else {
+            ""
+        };
         let schema = Arc::new(parse_message_type(&format!(
             "message spark_temporal {{
                 REQUIRED INT32 d (DATE);
@@ -2912,14 +2906,30 @@ mod tests {
         assert_spark_legacy_rebase_through_table_object_stores(false).await
     }
 
-    /// A table with one Spark LEGACY data file that has a deletion vector deleting `deleted_row`.
-    /// `stats` is the JSON of the file's Delta-log statistics. With `pruning_friendly` the file has
-    /// page-level statistics, bloom filters and one row group per row.
-    async fn legacy_deletion_vector_table(
+    #[derive(Clone, Copy)]
+    enum DvTemporalFooter {
+        Legacy,
+        Corrected,
+    }
+
+    #[derive(Clone, Copy)]
+    enum DvPruningLayout {
+        None,
+        RowGroups,
+        Pages,
+        BloomFilters,
+    }
+
+    /// A table with one temporal data file that has a deletion vector deleting `deleted_row`.
+    /// `stats` is the JSON of the file's Delta-log statistics. The pruning layout can create one
+    /// row group per row or several pages in one row group.
+    async fn temporal_deletion_vector_table(
         days: Vec<i32>,
+        ordinary_values: Option<Vec<i32>>,
         deleted_row: u64,
         stats: &str,
-        pruning_friendly: bool,
+        footer: DvTemporalFooter,
+        pruning_layout: DvPruningLayout,
     ) -> TestResult<(tempfile::TempDir, crate::DeltaTable)> {
         use delta_kernel::actions::deletion_vector_writer::{
             KernelDeletionVector, StreamingDeletionVectorWriter,
@@ -2928,20 +2938,49 @@ mod tests {
 
         let dir = tempfile::tempdir()?;
         std::fs::create_dir(dir.path().join("_delta_log"))?;
-        let schema = Arc::new(Schema::new(vec![Field::new("d", DataType::Date32, false)]));
-        let data_path = dir.path().join("legacy.parquet");
-        let batch =
-            RecordBatch::try_new(Arc::clone(&schema), vec![Arc::new(Date32Array::from(days))])?;
-        let mut properties = WriterProperties::builder().set_key_value_metadata(Some(vec![
-            KeyValue::new("org.apache.spark.version".into(), Some("4.2.0".into())),
-            KeyValue::new("org.apache.spark.legacyDateTime".into(), Some("".into())),
-        ]));
-        if pruning_friendly {
-            properties = properties
+        let has_ordinary_values = ordinary_values.is_some();
+        let mut fields = vec![Field::new("d", DataType::Date32, false)];
+        let mut columns: Vec<ArrayRef> = vec![Arc::new(Date32Array::from(days))];
+        if let Some(ordinary_values) = ordinary_values {
+            fields.push(Field::new("id", DataType::Int32, false));
+            columns.push(Arc::new(Int32Array::from(ordinary_values)));
+        }
+        let schema = Arc::new(Schema::new(fields));
+        let filename = match footer {
+            DvTemporalFooter::Legacy => "legacy.parquet",
+            DvTemporalFooter::Corrected => "corrected.parquet",
+        };
+        let data_path = dir.path().join(filename);
+        let row_count = columns[0].len();
+        assert!(columns.iter().all(|column| column.len() == row_count));
+        let batch = RecordBatch::try_new(Arc::clone(&schema), columns)?;
+        let mut metadata = vec![KeyValue::new(
+            "org.apache.spark.version".into(),
+            Some("4.2.0".into()),
+        )];
+        if matches!(footer, DvTemporalFooter::Legacy) {
+            metadata.push(KeyValue::new(
+                "org.apache.spark.legacyDateTime".into(),
+                Some("".into()),
+            ));
+        }
+        let mut properties = WriterProperties::builder().set_key_value_metadata(Some(metadata));
+        properties = match pruning_layout {
+            DvPruningLayout::None => properties,
+            DvPruningLayout::RowGroups => properties
                 .set_statistics_enabled(EnabledStatistics::Page)
                 .set_bloom_filter_enabled(true)
-                .set_max_row_group_row_count(Some(1));
-        }
+                .set_max_row_group_row_count(Some(1)),
+            DvPruningLayout::Pages => properties
+                .set_statistics_enabled(EnabledStatistics::Page)
+                .set_write_batch_size(2)
+                .set_data_page_row_count_limit(2)
+                .set_max_row_group_row_count(Some(row_count.max(1))),
+            DvPruningLayout::BloomFilters => properties
+                .set_statistics_enabled(EnabledStatistics::None)
+                .set_bloom_filter_enabled(true)
+                .set_max_row_group_row_count(Some(1)),
+        };
         let mut buffer = Vec::new();
         let mut writer = ArrowWriter::try_new(&mut buffer, schema, Some(properties.build()))?;
         writer.write(&batch)?;
@@ -2956,9 +2995,15 @@ mod tests {
         let written = dv_writer.write_deletion_vector(dv)?;
         dv_writer.finalize()?;
 
-        let delta_schema = json!({"type":"struct","fields":[{
+        let mut delta_fields = vec![json!({
             "name":"d","type":"date","nullable":false,"metadata":{}
-        }]});
+        })];
+        if has_ordinary_values {
+            delta_fields.push(json!({
+                "name":"id","type":"integer","nullable":false,"metadata":{}
+            }));
+        }
+        let delta_schema = json!({"type":"struct","fields":delta_fields});
         let actions = [
             json!({"protocol":{"minReaderVersion":3,"minWriterVersion":7,
                 "readerFeatures":["deletionVectors"],
@@ -2970,7 +3015,7 @@ mod tests {
                 "configuration":{"delta.enableDeletionVectors":"true"}
             }}),
             json!({"add":{
-                "path":"legacy.parquet","partitionValues":{},
+                "path":filename,"partitionValues":{},
                 "size":std::fs::metadata(&data_path)?.len(),
                 "modificationTime":0,"dataChange":true,
                 "stats":stats,
@@ -2993,6 +3038,30 @@ mod tests {
         let table =
             crate::DeltaTable::try_from_url(Url::from_directory_path(dir.path()).unwrap()).await?;
         Ok((dir, table))
+    }
+
+    /// A table with one Spark LEGACY data file that has a deletion vector deleting `deleted_row`.
+    /// With `pruning_friendly` the file has page statistics, bloom filters and one row group per
+    /// row.
+    async fn legacy_deletion_vector_table(
+        days: Vec<i32>,
+        deleted_row: u64,
+        stats: &str,
+        pruning_friendly: bool,
+    ) -> TestResult<(tempfile::TempDir, crate::DeltaTable)> {
+        temporal_deletion_vector_table(
+            days,
+            None,
+            deleted_row,
+            stats,
+            DvTemporalFooter::Legacy,
+            if pruning_friendly {
+                DvPruningLayout::RowGroups
+            } else {
+                DvPruningLayout::None
+            },
+        )
+        .await
     }
 
     #[tokio::test]
@@ -3062,6 +3131,585 @@ mod tests {
             .await?
             .is_empty()
         );
+        Ok(())
+    }
+
+    /// Delta-log statistics contain Spark's logical proleptic values, while Parquet footer
+    /// statistics contain the raw hybrid-calendar days. The DV path must not use the raw footer
+    /// statistics to prune the logical match, for any requested partition count or row-filter
+    /// pushdown setting.
+    #[tokio::test]
+    async fn test_spark_legacy_date_dv_never_prunes_with_raw_parquet_footer_stats() -> TestResult {
+        use datafusion::common::tree_node::TreeNodeRecursion;
+        use datafusion::physical_plan::filter::FilterExec;
+
+        let (_dir, table) = legacy_deletion_vector_table(
+            vec![RAW_DAY, RAW_DAY + 2],
+            1,
+            r#"{"numRecords":2,"minValues":{"d":"1000-03-01"},"maxValues":{"d":"1000-03-02"},"nullCount":{"d":0}}"#,
+            true,
+        )
+        .await?;
+
+        for target_partitions in [1, 2, 4] {
+            for pushdown_filters in [false, true] {
+                let overrides = std::collections::HashMap::from([
+                    (
+                        "datafusion.execution.target_partitions".to_string(),
+                        target_partitions.to_string(),
+                    ),
+                    (
+                        "datafusion.execution.parquet.pruning".to_string(),
+                        "true".to_string(),
+                    ),
+                    (
+                        "datafusion.execution.parquet.enable_page_index".to_string(),
+                        "true".to_string(),
+                    ),
+                    (
+                        "datafusion.execution.parquet.pushdown_filters".to_string(),
+                        pushdown_filters.to_string(),
+                    ),
+                    (
+                        "datafusion.execution.parquet.bloom_filter_on_read".to_string(),
+                        "true".to_string(),
+                    ),
+                ]);
+                let session = crate::delta_datafusion::session::DeltaSessionContext::new_with_session_overrides(
+                    &overrides,
+                )?
+                .into_inner();
+                session.register_table("legacy_dv", table.table_provider().await?)?;
+                let sql = "SELECT CAST(d AS STRING) AS d FROM legacy_dv \
+                           WHERE d = DATE '1000-03-01'";
+                let plan = session.sql(sql).await?.create_physical_plan().await?;
+                let mut filters = 0;
+                let mut predicates = 0;
+                plan.apply(|node| {
+                    filters += usize::from(node.downcast_ref::<FilterExec>().is_some());
+                    if let Some(source) = node.downcast_ref::<DataSourceExec>()
+                        && let Some((_, parquet)) =
+                            source.downcast_to_file_source::<ParquetSource>()
+                    {
+                        predicates += usize::from(parquet.filter().is_some());
+                    }
+                    Ok(TreeNodeRecursion::Continue)
+                })?;
+                assert_eq!(
+                    predicates, 1,
+                    "the DV scan must retain its Parquet predicate"
+                );
+                assert!(
+                    filters >= 1,
+                    "the exact parent filter must remain above the DV scan"
+                );
+                let batches = collect(plan, session.task_ctx()).await?;
+                assert_batches_sorted_eq!(
+                    [
+                        "+------------+",
+                        "| d          |",
+                        "+------------+",
+                        "| 1000-03-01 |",
+                        "+------------+",
+                    ],
+                    &batches
+                );
+            }
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_spark_legacy_date_dv_never_uses_raw_page_stats() -> TestResult {
+        use parquet::file::{
+            reader::{FileReader, SerializedFileReader},
+            serialized_reader::ReadOptionsBuilder,
+        };
+
+        let (dir, table) = temporal_deletion_vector_table(
+            vec![RAW_DAY, RAW_DAY, 0, 1, 2, 3],
+            None,
+            1,
+            r#"{"numRecords":6}"#,
+            DvTemporalFooter::Legacy,
+            DvPruningLayout::Pages,
+        )
+        .await?;
+        let reader = SerializedFileReader::new_with_options(
+            bytes::Bytes::from(std::fs::read(dir.path().join("legacy.parquet"))?),
+            ReadOptionsBuilder::new().with_page_index().build(),
+        )?;
+        assert_eq!(reader.metadata().num_row_groups(), 1);
+        assert_eq!(
+            reader
+                .metadata()
+                .page_index()
+                .and_then(|index| index.offset_index(0, 0))
+                .expect("the multi-page fixture must have an offset index")
+                .page_locations()
+                .len(),
+            3,
+            "the fixture must contain three two-row pages"
+        );
+        let overrides = std::collections::HashMap::from([
+            (
+                "datafusion.execution.parquet.pruning".to_string(),
+                "true".to_string(),
+            ),
+            (
+                "datafusion.execution.parquet.enable_page_index".to_string(),
+                "true".to_string(),
+            ),
+            (
+                "datafusion.execution.parquet.pushdown_filters".to_string(),
+                "false".to_string(),
+            ),
+        ]);
+        let session =
+            crate::delta_datafusion::session::DeltaSessionContext::new_with_session_overrides(
+                &overrides,
+            )?
+            .into_inner();
+        session.register_table("legacy_dv", table.table_provider().await?)?;
+        let plan = session
+            .sql(
+                "SELECT CAST(d AS STRING) AS d FROM legacy_dv \
+                 WHERE d = DATE '1000-03-01'",
+            )
+            .await?
+            .create_physical_plan()
+            .await?;
+        let batches = collect(Arc::clone(&plan), session.task_ctx()).await?;
+        assert_batches_sorted_eq!(
+            [
+                "+------------+",
+                "| d          |",
+                "+------------+",
+                "| 1000-03-01 |",
+                "+------------+",
+            ],
+            &batches
+        );
+        assert_eq!(
+            parquet_metric_by_file(&plan, "page_index_rows_pruned", "legacy.parquet"),
+            0,
+            "raw LEGACY page statistics must not prune decoded DV rows"
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_spark_legacy_date_dv_never_uses_raw_bloom_filter() -> TestResult {
+        use parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
+
+        let (dir, table) = temporal_deletion_vector_table(
+            vec![RAW_DAY, 0],
+            Some(vec![1, 2]),
+            1,
+            r#"{"numRecords":2}"#,
+            DvTemporalFooter::Legacy,
+            DvPruningLayout::BloomFilters,
+        )
+        .await?;
+        let parquet = std::fs::read(dir.path().join("legacy.parquet"))?;
+        let metadata = ParquetRecordBatchReaderBuilder::try_new(bytes::Bytes::from(parquet))?;
+        assert!(
+            metadata
+                .metadata()
+                .row_groups()
+                .iter()
+                .all(|row_group| row_group.column(0).bloom_filter_offset().is_some()),
+            "the fixture must contain a DATE bloom filter in every row group"
+        );
+        let overrides = std::collections::HashMap::from([
+            (
+                "datafusion.execution.parquet.pruning".to_string(),
+                "true".to_string(),
+            ),
+            (
+                "datafusion.execution.parquet.enable_page_index".to_string(),
+                "false".to_string(),
+            ),
+            (
+                "datafusion.execution.parquet.pushdown_filters".to_string(),
+                "false".to_string(),
+            ),
+            (
+                "datafusion.execution.parquet.bloom_filter_on_read".to_string(),
+                "true".to_string(),
+            ),
+        ]);
+        let session =
+            crate::delta_datafusion::session::DeltaSessionContext::new_with_session_overrides(
+                &overrides,
+            )?
+            .into_inner();
+        session.register_table("legacy_dv", table.table_provider().await?)?;
+        let plan = session
+            .sql(
+                "SELECT CAST(d AS STRING) AS d FROM legacy_dv \
+                 WHERE d = DATE '1000-03-01'",
+            )
+            .await?
+            .create_physical_plan()
+            .await?;
+        let batches = collect(Arc::clone(&plan), session.task_ctx()).await?;
+        assert_batches_sorted_eq!(
+            [
+                "+------------+",
+                "| d          |",
+                "+------------+",
+                "| 1000-03-01 |",
+                "+------------+",
+            ],
+            &batches
+        );
+        assert_eq!(
+            parquet_metric_by_file(&plan, "row_groups_pruned_bloom_filter", "legacy.parquet"),
+            0,
+            "the raw LEGACY DATE bloom filter must not prune the logical match"
+        );
+        // DF56 currently treats DATE bloom lookups as unknown. An ordinary-column control,
+        // without row-group statistics, proves that this scan really uses bloom pruning.
+        let control = session
+            .sql("SELECT CAST(d AS STRING) AS d, id FROM legacy_dv WHERE id = 999")
+            .await?
+            .create_physical_plan()
+            .await?;
+        let batches = collect(Arc::clone(&control), session.task_ctx()).await?;
+        assert_eq!(batches.iter().map(RecordBatch::num_rows).sum::<usize>(), 0);
+        assert_eq!(
+            parquet_metric_by_file(&control, "row_groups_pruned_bloom_filter", "legacy.parquet"),
+            2,
+            "the ordinary-column bloom control must prune both row groups"
+        );
+        let sanitized = rebase::without_legacy_temporal_pruning_for_test(metadata.metadata())?
+            .expect("a LEGACY DATE footer must be sanitized");
+        assert!(
+            sanitized
+                .row_groups()
+                .iter()
+                .all(|row_group| row_group.column(0).bloom_filter_offset().is_none()),
+            "the DV reader must hide every raw LEGACY DATE bloom filter"
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_corrected_date_dv_keeps_row_group_pruning() -> TestResult {
+        let (_dir, table) = temporal_deletion_vector_table(
+            vec![CORRECTED_DAY, 0],
+            None,
+            1,
+            r#"{"numRecords":2}"#,
+            DvTemporalFooter::Corrected,
+            DvPruningLayout::RowGroups,
+        )
+        .await?;
+        let overrides = std::collections::HashMap::from([
+            (
+                "datafusion.execution.parquet.pruning".to_string(),
+                "true".to_string(),
+            ),
+            (
+                "datafusion.execution.parquet.enable_page_index".to_string(),
+                "false".to_string(),
+            ),
+            (
+                "datafusion.execution.parquet.pushdown_filters".to_string(),
+                "false".to_string(),
+            ),
+        ]);
+        let session =
+            crate::delta_datafusion::session::DeltaSessionContext::new_with_session_overrides(
+                &overrides,
+            )?
+            .into_inner();
+        session.register_table("corrected_dv", table.table_provider().await?)?;
+        let plan = session
+            .sql(
+                "SELECT CAST(d AS STRING) AS d FROM corrected_dv \
+                 WHERE d = DATE '1000-03-01'",
+            )
+            .await?
+            .create_physical_plan()
+            .await?;
+        let batches = collect(Arc::clone(&plan), session.task_ctx()).await?;
+        assert_batches_sorted_eq!(
+            [
+                "+------------+",
+                "| d          |",
+                "+------------+",
+                "| 1000-03-01 |",
+                "+------------+",
+            ],
+            &batches
+        );
+        assert_eq!(
+            parquet_metric_by_file(&plan, "row_groups_pruned_statistics", "corrected.parquet"),
+            1,
+            "CORRECTED footer statistics must retain temporal row-group pruning"
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_legacy_date_dv_keeps_ordinary_column_pruning() -> TestResult {
+        let (_dir, table) = temporal_deletion_vector_table(
+            vec![RAW_DAY; 4],
+            Some(vec![1, 2, 100, 101]),
+            3,
+            r#"{"numRecords":4}"#,
+            DvTemporalFooter::Legacy,
+            DvPruningLayout::RowGroups,
+        )
+        .await?;
+        let overrides = std::collections::HashMap::from([
+            (
+                "datafusion.execution.parquet.pruning".to_string(),
+                "true".to_string(),
+            ),
+            (
+                "datafusion.execution.parquet.enable_page_index".to_string(),
+                "false".to_string(),
+            ),
+            (
+                "datafusion.execution.parquet.pushdown_filters".to_string(),
+                "false".to_string(),
+            ),
+        ]);
+        let session =
+            crate::delta_datafusion::session::DeltaSessionContext::new_with_session_overrides(
+                &overrides,
+            )?
+            .into_inner();
+        session.register_table("legacy_dv", table.table_provider().await?)?;
+        let plan = session
+            .sql(
+                "SELECT CAST(d AS STRING) AS d, id FROM legacy_dv \
+                 WHERE id >= 100",
+            )
+            .await?
+            .create_physical_plan()
+            .await?;
+        let batches = collect(Arc::clone(&plan), session.task_ctx()).await?;
+        assert_batches_sorted_eq!(
+            [
+                "+------------+-----+",
+                "| d          | id  |",
+                "+------------+-----+",
+                "| 1000-03-01 | 100 |",
+                "+------------+-----+",
+            ],
+            &batches
+        );
+        assert_eq!(
+            parquet_metric_by_file(&plan, "row_groups_pruned_statistics", "legacy.parquet"),
+            2,
+            "ordinary-column statistics must prune the two low-id row groups"
+        );
+        Ok(())
+    }
+
+    async fn multi_file_legacy_dv_table(
+        file_count: usize,
+    ) -> TestResult<(tempfile::TempDir, crate::DeltaTable)> {
+        let (dir, _table) =
+            legacy_deletion_vector_table(vec![RAW_DAY, 0], 1, r#"{"numRecords":2}"#, false).await?;
+        let log = dir.path().join("_delta_log/00000000000000000000.json");
+        let actions: Vec<serde_json::Value> = std::fs::read_to_string(&log)?
+            .lines()
+            .map(serde_json::from_str)
+            .collect::<Result<_, _>>()?;
+        let mut rewritten = actions
+            .iter()
+            .filter(|action| action.get("protocol").is_some() || action.get("metaData").is_some())
+            .cloned()
+            .collect::<Vec<_>>();
+        let template = actions
+            .iter()
+            .find(|action| action["add"]["path"] == "legacy.parquet")
+            .expect("fixture must contain its LEGACY DV file");
+        for index in 0..file_count {
+            let path = format!("legacy-{index}.parquet");
+            std::fs::copy(dir.path().join("legacy.parquet"), dir.path().join(&path))?;
+            let mut add = template.clone();
+            add["add"]["path"] = serde_json::Value::String(path);
+            rewritten.push(add);
+        }
+        std::fs::write(
+            &log,
+            rewritten
+                .iter()
+                .map(serde_json::Value::to_string)
+                .collect::<Vec<_>>()
+                .join("\n"),
+        )?;
+        let table = crate::open_table(Url::from_directory_path(dir.path()).unwrap()).await?;
+        Ok((dir, table))
+    }
+
+    fn multi_partition_dv_overrides() -> std::collections::HashMap<String, String> {
+        let mut overrides = partitions_overrides(4);
+        overrides.extend([
+            (
+                "datafusion.optimizer.repartition_file_scans".to_string(),
+                "true".to_string(),
+            ),
+            (
+                "datafusion.optimizer.repartition_file_min_size".to_string(),
+                "0".to_string(),
+            ),
+        ]);
+        overrides
+    }
+
+    async fn execute_all_partitions_concurrently(
+        plan: Arc<dyn ExecutionPlan>,
+        context: Arc<datafusion::execution::TaskContext>,
+    ) -> Result<Vec<RecordBatch>> {
+        let runs = (0..plan.properties().partitioning.partition_count()).map(|partition| {
+            let plan = Arc::clone(&plan);
+            let context = Arc::clone(&context);
+            async move {
+                plan.execute(partition, context)?
+                    .try_collect::<Vec<_>>()
+                    .await
+            }
+        });
+        Ok(futures::future::try_join_all(runs)
+            .await?
+            .into_iter()
+            .flatten()
+            .collect())
+    }
+
+    fn find_delta_scan(plan: &Arc<dyn ExecutionPlan>) -> Result<Arc<dyn ExecutionPlan>> {
+        let mut found = None;
+        plan.apply(|node| {
+            if node.downcast_ref::<exec::DeltaScanExec>().is_some() {
+                found = Some(Arc::clone(node));
+                Ok(datafusion::common::tree_node::TreeNodeRecursion::Stop)
+            } else {
+                Ok(datafusion::common::tree_node::TreeNodeRecursion::Continue)
+            }
+        })?;
+        found.ok_or_else(|| DataFusionError::Plan("optimized plan has no DeltaScanExec".into()))
+    }
+
+    #[tokio::test]
+    async fn test_multi_partition_legacy_dv_scan_guards_each_scan_directly() -> TestResult {
+        use datafusion::common::tree_node::TreeNodeRecursion;
+
+        let (_dir, table) = multi_file_legacy_dv_table(2).await?;
+        let overrides = multi_partition_dv_overrides();
+        let session =
+            crate::delta_datafusion::session::DeltaSessionContext::new_with_session_overrides(
+                &overrides,
+            )?
+            .into_inner();
+        session.register_table("legacy_dv", table.table_provider().await?)?;
+        let plan = session
+            .sql("SELECT CAST(d AS STRING) AS d FROM legacy_dv")
+            .await?
+            .create_physical_plan()
+            .await?;
+        assert_eq!(
+            plan.properties().partitioning.partition_count(),
+            4,
+            "the optimizer may repartition the logical scan output"
+        );
+        let delta_scan = find_delta_scan(&plan)?;
+        assert_eq!(
+            delta_scan.properties().partitioning.partition_count(),
+            2,
+            "the DV child must retain two whole-file execution partitions"
+        );
+
+        let mut direct_guards = 0;
+        let mut file_groups = 0;
+        let mut repartitions = 0;
+        delta_scan.apply(|node| {
+            repartitions += usize::from(
+                node.downcast_ref::<datafusion::physical_plan::repartition::RepartitionExec>()
+                    .is_some(),
+            );
+            if let Some(guard) = node.downcast_ref::<rebase::RebaseCoverageExec>() {
+                assert!(
+                    guard.input().downcast_ref::<DataSourceExec>().is_some(),
+                    "the coverage guard must sit directly on the Parquet scan"
+                );
+                direct_guards += 1;
+            }
+            if let Some(source) = node.downcast_ref::<DataSourceExec>()
+                && let Some((config, _)) = source.downcast_to_file_source::<ParquetSource>()
+            {
+                file_groups = file_groups.max(config.file_groups.len());
+            }
+            Ok(TreeNodeRecursion::Continue)
+        })?;
+        assert_eq!(direct_guards, 1);
+        assert_eq!(file_groups, 2);
+        assert_eq!(
+            repartitions, 0,
+            "the final optimized DV child must not contain RepartitionExec"
+        );
+        let batches = collect(plan, session.task_ctx()).await?;
+        assert_batches_sorted_eq!(
+            [
+                "+------------+",
+                "| d          |",
+                "+------------+",
+                "| 1000-03-01 |",
+                "| 1000-03-01 |",
+                "+------------+",
+            ],
+            &batches
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_multi_partition_legacy_dv_scan_is_concurrently_repeatable() -> TestResult {
+        let (_dir, table) = multi_file_legacy_dv_table(2).await?;
+        let overrides = multi_partition_dv_overrides();
+        let session = Arc::new(
+            crate::delta_datafusion::session::DeltaSessionContext::new_with_session_overrides(
+                &overrides,
+            )?
+            .into_inner(),
+        );
+        session.register_table("legacy_dv", table.table_provider().await?)?;
+        let plan = session
+            .sql("SELECT CAST(d AS STRING) AS d FROM legacy_dv")
+            .await?
+            .create_physical_plan()
+            .await?;
+        assert_eq!(plan.properties().partitioning.partition_count(), 4);
+        let delta_scan = find_delta_scan(&plan)?;
+        assert_eq!(delta_scan.properties().partitioning.partition_count(), 2);
+
+        for run in 1..=2 {
+            let batches =
+                execute_all_partitions_concurrently(Arc::clone(&delta_scan), session.task_ctx())
+                    .await?;
+            assert_batches_sorted_eq!(
+                [
+                    "+------------+",
+                    "| d          |",
+                    "+------------+",
+                    "| 1000-03-01 |",
+                    "| 1000-03-01 |",
+                    "+------------+",
+                ],
+                &batches
+            );
+            assert_eq!(
+                batches.iter().map(RecordBatch::num_rows).sum::<usize>(),
+                2,
+                "run {run}"
+            );
+        }
         Ok(())
     }
 

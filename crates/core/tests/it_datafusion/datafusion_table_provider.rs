@@ -122,7 +122,7 @@ async fn test_all_primitive_types() -> TestResult<()> {
     assert_batches_sorted_eq!(&expected, &batches);
 
     let plan = provider
-        .scan(&session.state(), Some(&vec![1, 3]), &[], None)
+        .scan(&session.state(), Some(&[1, 3]), &[], None)
         .await?;
     let batches: Vec<_> = collect_plan(plan, &session).await?;
     let expected = vec![
@@ -139,7 +139,7 @@ async fn test_all_primitive_types() -> TestResult<()> {
     assert_batches_sorted_eq!(&expected, &batches);
 
     let plan = provider
-        .scan(&session.state(), Some(&vec![1, 3]), &[], Some(2))
+        .scan(&session.state(), Some(&[1, 3]), &[], Some(2))
         .await?;
     let batches: Vec<_> = collect_plan(plan, &session).await?;
     let expected = vec![
@@ -163,7 +163,7 @@ async fn test_all_primitive_types() -> TestResult<()> {
         .pushdown_filters = true;
     let pred = col("float64").gt(lit(2.0_f64));
     let plan = provider
-        .scan(&session.state(), Some(&vec![1, 3, 6]), &[pred], None)
+        .scan(&session.state(), Some(&[1, 3, 6]), &[pred], None)
         .await?;
     let batches: Vec<_> = collect_plan(plan, &session).await?;
     let expected = vec![
@@ -293,7 +293,7 @@ async fn test_multi_partitioned() -> TestResult<()> {
     // in a predicate but not part of the end result in the passed projection.
     let pred = col("letter").eq(lit("/%20%f"));
     let plan = provider
-        .scan(&session.state(), Some(&vec![3]), &[pred], None)
+        .scan(&session.state(), Some(&[3]), &[pred], None)
         .await?;
     let batches: Vec<_> = collect_plan(plan, &session).await?;
     let expected = vec![
@@ -309,7 +309,7 @@ async fn test_multi_partitioned() -> TestResult<()> {
     // but we still need to process predicates properly within the scan.
     let pred = col("letter").eq(lit("/%20%f"));
     let plan = provider
-        .scan(&session.state(), Some(&vec![]), &[pred], None)
+        .scan(&session.state(), Some(&[]), &[pred], None)
         .await?;
     let batches: Vec<_> = collect_plan(plan, &session).await?;
     let expected = vec!["++", "++", "++"];
