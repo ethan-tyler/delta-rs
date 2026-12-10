@@ -100,6 +100,7 @@ pub mod committer;
 pub mod config;
 pub(crate) mod default_logstore;
 pub(crate) mod factories;
+pub(crate) mod read_cache;
 pub mod scope;
 pub(crate) mod storage;
 
@@ -638,6 +639,7 @@ impl<T: LogStore + ?Sized> LogStore for Arc<T> {
 }
 
 pub(crate) fn get_engine(store: Arc<dyn ObjectStore>) -> Arc<dyn Engine> {
+    let store = Arc::new(read_cache::LogReadCache::new(store));
     let handle = tokio::runtime::Handle::current();
     match handle.runtime_flavor() {
         RuntimeFlavor::MultiThread => Arc::new(

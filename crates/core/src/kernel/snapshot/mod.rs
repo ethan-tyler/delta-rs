@@ -274,7 +274,14 @@ impl Snapshot {
     /// Create a new [`Snapshot`] instance
     pub async fn try_new(log_store: &dyn LogStore, version: Option<Version>) -> DeltaResult<Self> {
         let engine = log_store.engine();
+        Self::try_new_with_log_store_engine(log_store, engine, version).await
+    }
 
+    async fn try_new_with_log_store_engine(
+        log_store: &dyn LogStore,
+        engine: Arc<dyn Engine>,
+        version: Option<Version>,
+    ) -> DeltaResult<Self> {
         // NB: kernel engine uses Url::join to construct paths,
         // if the path does not end with a slash, the would override the entire path.
         // So we need to be extra sure its ends with a slash.
@@ -1392,14 +1399,19 @@ pub(crate) async fn resolve_snapshot(
 impl EagerSnapshot {
     /// Create a new [`EagerSnapshot`] instance
     pub async fn try_new(log_store: &dyn LogStore, version: Option<Version>) -> DeltaResult<Self> {
-        let snapshot = Snapshot::try_new(log_store, version).await?;
-        Self::try_new_with_snapshot(log_store, snapshot.into()).await
+        let engine = log_store.engine();
+        let snapshot = Arc::new(
+            Snapshot::try_new_with_log_store_engine(log_store, engine.clone(), version).await?,
+        );
+        let snapshot = snapshot.materialize_files_with_engine(engine, None).await?;
+        Ok(Self { snapshot })
     }
 
     /// Materialize active-file metadata through kernel replay; this does not set a kernel scan mode.
     /// Direct [`Snapshot`] construction remains lazy, while this constructor and
     /// [`resolve_snapshot`] require materialized files, including for metadata-only callers.
     /// See [issue 4584](https://github.com/delta-io/delta-rs/issues/4584) for the ongoing migration.
+    #[cfg_attr(not(any(test, feature = "datafusion")), allow(dead_code))]
     pub(crate) async fn try_new_with_snapshot(
         log_store: &dyn LogStore,
         snapshot: Arc<Snapshot>,

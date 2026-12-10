@@ -500,8 +500,12 @@ mod tests {
 
     use std::sync::atomic::{AtomicUsize, Ordering};
 
-    use object_store::memory::InMemory;
+    use bytes::Bytes;
+    use object_store::{ObjectStoreExt as _, memory::InMemory, path::Path};
 
+    use crate::DeltaTableBuilder;
+    use crate::delta_datafusion::engine::DataFusionEngine;
+    use crate::kernel::Snapshot;
     use crate::logstore::{LogStoreRef, StorageConfig, logstore_with};
     use crate::test_utils::datafusion::{WrapperSession, make_test_scalar_udf};
 
@@ -706,6 +710,78 @@ mod tests {
                 .is_err()
         );
         assert!(!third_registry.should_use_table_store(session.runtime_env()));
+    }
+
+    fn metadata_log(metadata_id: &str) -> Bytes {
+        Bytes::from(format!(
+            r#"{{"protocol":{{"minReaderVersion":1,"minWriterVersion":2}}}}
+{{"metaData":{{"id":"{metadata_id}","format":{{"provider":"parquet","options":{{}}}},"schemaString":"{{\"type\":\"struct\",\"fields\":[]}}","partitionColumns":[],"configuration":{{}},"createdTime":0}}}}
+"#
+        ))
+    }
+
+    /// Guard for session reuse; `DataFusionEngine` does not use the operation-scoped log cache.
+    #[tokio::test]
+    async fn delete_and_recreate_at_one_url_does_not_reuse_log_bytes() {
+        let root = Url::parse("memory://session-recreated-table/").unwrap();
+        let commit = Path::from("_delta_log/00000000000000000000.json");
+        let store = Arc::new(InMemory::new());
+        store
+            .put(&commit, metadata_log("first").into())
+            .await
+            .unwrap();
+        let log_store = DeltaTableBuilder::from_url(root.clone())
+            .unwrap()
+            .with_storage_backend(store.clone(), root.clone())
+            .build_storage()
+            .unwrap();
+        let session = create_session().state();
+        session
+            .ensure_object_store_registered(log_store.as_ref())
+            .unwrap();
+        let engine = DataFusionEngine::new_from_session(&session);
+
+        let first = Snapshot::try_new_with_engine(engine.clone(), root.clone(), None)
+            .await
+            .unwrap();
+        assert_eq!(first.metadata().id(), "first");
+
+        store.delete(&commit).await.unwrap();
+        store
+            .put(&commit, metadata_log("second").into())
+            .await
+            .unwrap();
+        let second = Snapshot::try_new_with_engine(engine, root, None)
+            .await
+            .unwrap();
+        assert_eq!(second.metadata().id(), "second");
+    }
+
+    #[tokio::test]
+    async fn snapshot_try_new_scopes_the_log_cache_to_one_open() {
+        let root = Url::parse("memory://snapshot-recreated-table/").unwrap();
+        let commit = Path::from("_delta_log/00000000000000000000.json");
+        let store = Arc::new(InMemory::new());
+        store
+            .put(&commit, metadata_log("first").into())
+            .await
+            .unwrap();
+        let log_store = DeltaTableBuilder::from_url(root.clone())
+            .unwrap()
+            .with_storage_backend(store.clone(), root)
+            .build_storage()
+            .unwrap();
+
+        let first = Snapshot::try_new(log_store.as_ref(), None).await.unwrap();
+        assert_eq!(first.metadata().id(), "first");
+
+        store.delete(&commit).await.unwrap();
+        store
+            .put(&commit, metadata_log("second").into())
+            .await
+            .unwrap();
+        let second = Snapshot::try_new(log_store.as_ref(), None).await.unwrap();
+        assert_eq!(second.metadata().id(), "second");
     }
 
     #[test]

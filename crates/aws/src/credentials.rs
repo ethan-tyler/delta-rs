@@ -6,13 +6,17 @@ use std::str::FromStr;
 use std::sync::Arc;
 use std::time::SystemTime;
 
+use aws_config::Region;
 use aws_config::SdkConfig;
 use aws_config::default_provider::credentials::DefaultCredentialsChain;
+use aws_config::environment::EnvironmentVariableRegionProvider;
 use aws_config::meta::credentials::CredentialsProviderChain;
+use aws_config::meta::region::RegionProviderChain;
+use aws_config::profile::ProfileFileRegionProvider;
 use aws_config::sts::AssumeRoleProvider;
 use aws_credential_types::Credentials;
 use aws_credential_types::provider::error::CredentialsError;
-use aws_credential_types::provider::{ProvideCredentials, future};
+use aws_credential_types::provider::{ProvideCredentials, SharedCredentialsProvider, future};
 
 use deltalake_core::DeltaResult;
 use deltalake_core::logstore::object_store::aws::{AmazonS3ConfigKey, AwsCredential};
@@ -23,6 +27,16 @@ use tokio::sync::Mutex;
 use tracing::log::*;
 
 use crate::constants;
+
+#[cfg(test)]
+static DEFAULT_CHAIN_BUILDS: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(0);
+
+async fn build_default_credentials_chain() -> DefaultCredentialsChain {
+    #[cfg(test)]
+    DEFAULT_CHAIN_BUILDS.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    DefaultCredentialsChain::builder().build().await
+}
 
 /// An [object_store::CredentialProvider] which handles converting a populated [SdkConfig]
 /// into a necessary [AwsCredential] type for configuring [object_store::aws::AmazonS3]
@@ -123,6 +137,14 @@ pub(crate) struct OptionsCredentialsProvider {
 }
 
 impl OptionsCredentialsProvider {
+    fn config_keys(&self) -> HashMap<AmazonS3ConfigKey, String> {
+        HashMap::from_iter(self.options.iter().filter_map(|(key, value)| {
+            AmazonS3ConfigKey::from_str(&key.to_lowercase())
+                .ok()
+                .map(|key| (key, value.clone()))
+        }))
+    }
+
     /// Look at the options configured on the provider and return an appropriate
     /// [Credentials] instance for AWS SDK credential resolution
     fn credentials(&self) -> aws_credential_types::provider::Result {
@@ -131,13 +153,7 @@ impl OptionsCredentialsProvider {
         // StorageOptions can have a variety of flavors because
         // [object_store::aws::AmazonS3ConfigKey] supports a couple different variants for key
         // names.
-        let config_keys: HashMap<AmazonS3ConfigKey, String> =
-            HashMap::from_iter(self.options.iter().filter_map(|(k, v)| {
-                match AmazonS3ConfigKey::from_str(&k.to_lowercase()) {
-                    Ok(k) => Some((k, v.into())),
-                    Err(_) => None,
-                }
-            }));
+        let config_keys = self.config_keys();
 
         let access_key = config_keys.get(&AmazonS3ConfigKey::AccessKeyId).ok_or(
             CredentialsError::not_loaded("access key not in StorageOptions"),
@@ -155,6 +171,27 @@ impl OptionsCredentialsProvider {
             OPTS_PROVIDER,
         ))
     }
+}
+
+/// Region sources that cannot contact IMDS.
+///
+/// Static credentials use the explicit storage option first, then `AWS_REGION` /
+/// `AWS_DEFAULT_REGION`, then the selected profile. If none supplies a region, the SDK config's
+/// region remains unset and callers that require one must provide it explicitly.
+fn static_credentials_region_provider(
+    options_provider: &OptionsCredentialsProvider,
+) -> RegionProviderChain {
+    let option_region = options_provider
+        .config_keys()
+        .remove(&AmazonS3ConfigKey::Region)
+        .map(Region::new);
+    let mut profile = ProfileFileRegionProvider::builder();
+    if let Some(profile_name) = options_provider.options.get(constants::AWS_PROFILE) {
+        profile = profile.profile_name(profile_name);
+    }
+    RegionProviderChain::first_try(option_region)
+        .or_else(EnvironmentVariableRegionProvider::new())
+        .or_else(profile.build())
 }
 
 impl ProvideCredentials for OptionsCredentialsProvider {
@@ -262,12 +299,43 @@ fn assume_session_name(options: &HashMap<String, String>) -> String {
     assume_session.unwrap_or_else(assume_role_session_name)
 }
 
+fn has_web_identity_configuration(options: &HashMap<String, String>) -> bool {
+    [
+        constants::AWS_WEB_IDENTITY_TOKEN_FILE,
+        constants::AWS_ROLE_ARN,
+    ]
+    .into_iter()
+    .any(|key| options.contains_key(key) || std::env::var_os(key).is_some())
+}
+
 /// Take a set of [StorageOptions] and produce an appropriate AWS SDK [SdkConfig]
 /// for use with various AWS SDK APIs, such as in our [S3DynamoDbLogStore](crate::logstore::S3DynamoDbLogStore)
 pub async fn resolve_credentials(options: &HashMap<String, String>) -> DeltaResult<SdkConfig> {
-    let default_provider = DefaultCredentialsChain::builder().build().await;
+    let options_provider = OptionsCredentialsProvider {
+        options: options.clone(),
+    };
+    let has_static_credentials = options_provider.credentials().is_ok();
+    let assume_role = assume_role_arn(options);
+    let bypass_default_chain =
+        has_static_credentials && assume_role.is_none() && !has_web_identity_configuration(options);
+    let static_config = if bypass_default_chain {
+        Some(
+            aws_config::from_env()
+                .credentials_provider(options_provider.clone())
+                .region(static_credentials_region_provider(&options_provider))
+                .load()
+                .await,
+        )
+    } else {
+        None
+    };
+    let default_provider = if bypass_default_chain {
+        None
+    } else {
+        Some(build_default_credentials_chain().await)
+    };
 
-    let credentials_provider = match assume_role_arn(options) {
+    let mut credentials_provider = match assume_role {
         Some(arn) => {
             debug!("Configuring AssumeRoleProvider with role arn: {arn}");
             CredentialsProviderChain::first_try(
@@ -277,22 +345,20 @@ pub async fn resolve_credentials(options: &HashMap<String, String>) -> DeltaResu
                     .build()
                     .await,
             )
-            .or_else(
-                "StorageOptions",
-                OptionsCredentialsProvider {
-                    options: options.clone(),
-                },
-            )
-            .or_else("DefaultChain", default_provider)
+            .or_else("StorageOptions", options_provider.clone())
         }
-        None => CredentialsProviderChain::first_try(
-            "StorageOptions",
-            OptionsCredentialsProvider {
-                options: options.clone(),
-            },
-        )
-        .or_else("DefaultChain", default_provider),
+        None => CredentialsProviderChain::first_try("StorageOptions", options_provider.clone()),
     };
+    if let Some(default_provider) = default_provider {
+        credentials_provider = credentials_provider.or_else("DefaultChain", default_provider);
+    }
+
+    if let Some(config) = static_config {
+        return Ok(config
+            .into_builder()
+            .credentials_provider(SharedCredentialsProvider::new(credentials_provider))
+            .build());
+    }
 
     Ok(aws_config::from_env()
         .credentials_provider(credentials_provider)
@@ -304,6 +370,191 @@ pub async fn resolve_credentials(options: &HashMap<String, String>) -> DeltaResu
 mod tests {
     use super::*;
     use serial_test::serial;
+
+    struct ScopedEnv {
+        key: &'static str,
+        original: Option<std::ffi::OsString>,
+    }
+
+    impl ScopedEnv {
+        fn set(key: &'static str, value: impl AsRef<std::ffi::OsStr>) -> Self {
+            let original = std::env::var_os(key);
+            // SAFETY: credential tests that mutate process environment are serialized.
+            unsafe { std::env::set_var(key, value) };
+            Self { key, original }
+        }
+
+        fn remove(key: &'static str) -> Self {
+            let original = std::env::var_os(key);
+            // SAFETY: credential tests that mutate process environment are serialized.
+            unsafe { std::env::remove_var(key) };
+            Self { key, original }
+        }
+    }
+
+    impl Drop for ScopedEnv {
+        fn drop(&mut self) {
+            // SAFETY: credential tests that mutate process environment are serialized.
+            unsafe {
+                match &self.original {
+                    Some(value) => std::env::set_var(self.key, value),
+                    None => std::env::remove_var(self.key),
+                }
+            }
+        }
+    }
+
+    fn static_options() -> HashMap<String, String> {
+        HashMap::from([
+            (
+                constants::AWS_ACCESS_KEY_ID.to_string(),
+                "test_id".to_string(),
+            ),
+            (
+                constants::AWS_SECRET_ACCESS_KEY.to_string(),
+                "test_secret".to_string(),
+            ),
+        ])
+    }
+
+    fn reset_default_chain_builds() {
+        DEFAULT_CHAIN_BUILDS.store(0, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    fn default_chain_builds() -> usize {
+        DEFAULT_CHAIN_BUILDS.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    #[tokio::test]
+    #[serial]
+    async fn static_credentials_skip_default_chain_while_missing_static_uses_it() {
+        let _web_identity_token = ScopedEnv::remove(constants::AWS_WEB_IDENTITY_TOKEN_FILE);
+        let _web_identity_role = ScopedEnv::remove(constants::AWS_ROLE_ARN);
+        reset_default_chain_builds();
+        let mut options = static_options();
+        options.insert(constants::AWS_REGION.to_string(), "us-west-2".to_string());
+
+        let config = resolve_credentials(&options).await.unwrap();
+        assert_eq!(default_chain_builds(), 0);
+        assert_eq!(
+            config.region().map(|region| region.as_ref()),
+            Some("us-west-2")
+        );
+
+        let mut options = static_options();
+        options.insert("region".to_string(), "us-east-1".to_string());
+        let config = resolve_credentials(&options).await.unwrap();
+        assert_eq!(default_chain_builds(), 0);
+        assert_eq!(
+            config.region().map(|region| region.as_ref()),
+            Some("us-east-1")
+        );
+
+        {
+            let _region = ScopedEnv::set(constants::AWS_REGION, "us-east-2");
+            let _default_region = ScopedEnv::remove("AWS_DEFAULT_REGION");
+            let config = resolve_credentials(&static_options()).await.unwrap();
+            assert_eq!(default_chain_builds(), 0);
+            assert_eq!(
+                config.region().map(|region| region.as_ref()),
+                Some("us-east-2")
+            );
+        }
+
+        {
+            let _region = ScopedEnv::remove(constants::AWS_REGION);
+            let _default_region = ScopedEnv::set("AWS_DEFAULT_REGION", "ca-central-1");
+            let config = resolve_credentials(&static_options()).await.unwrap();
+            assert_eq!(default_chain_builds(), 0);
+            assert_eq!(
+                config.region().map(|region| region.as_ref()),
+                Some("ca-central-1")
+            );
+        }
+
+        let config_path = std::env::temp_dir().join(format!(
+            "delta-rs-static-region-{}-{}.config",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::write(
+            &config_path,
+            "[profile static-region-test]\nregion = ap-southeast-2\n",
+        )
+        .unwrap();
+        {
+            let _config_file = ScopedEnv::set("AWS_CONFIG_FILE", &config_path);
+            let _region = ScopedEnv::remove(constants::AWS_REGION);
+            let _default_region = ScopedEnv::remove("AWS_DEFAULT_REGION");
+            let mut options = static_options();
+            options.insert(
+                constants::AWS_PROFILE.to_string(),
+                "static-region-test".to_string(),
+            );
+            let config = resolve_credentials(&options).await.unwrap();
+            assert_eq!(default_chain_builds(), 0);
+            assert_eq!(
+                config.region().map(|region| region.as_ref()),
+                Some("ap-southeast-2")
+            );
+        }
+
+        std::fs::write(&config_path, "").unwrap();
+        {
+            let _config_file = ScopedEnv::set("AWS_CONFIG_FILE", &config_path);
+            let _region = ScopedEnv::remove(constants::AWS_REGION);
+            let _default_region = ScopedEnv::remove("AWS_DEFAULT_REGION");
+            let config = resolve_credentials(&static_options()).await.unwrap();
+            assert_eq!(default_chain_builds(), 0);
+            assert!(config.region().is_none());
+        }
+        std::fs::remove_file(config_path).unwrap();
+
+        reset_default_chain_builds();
+        let config = resolve_credentials(&HashMap::new()).await.unwrap();
+        assert_eq!(default_chain_builds(), 1);
+        assert!(config.credentials_provider().is_some());
+    }
+
+    #[tokio::test]
+    #[serial]
+    async fn static_assume_role_credentials_keep_the_default_chain() {
+        reset_default_chain_builds();
+        let options = HashMap::from([
+            (
+                constants::AWS_ACCESS_KEY_ID.to_string(),
+                "test_id".to_string(),
+            ),
+            (
+                constants::AWS_SECRET_ACCESS_KEY.to_string(),
+                "test_secret".to_string(),
+            ),
+            (constants::AWS_REGION.to_string(), "us-west-2".to_string()),
+            (
+                constants::AWS_IAM_ROLE_ARN.to_string(),
+                "arn:aws:iam::123456789012:role/test".to_string(),
+            ),
+        ]);
+
+        resolve_credentials(&options).await.unwrap();
+        assert_eq!(default_chain_builds(), 1);
+
+        reset_default_chain_builds();
+        let mut options = static_options();
+        options.insert(
+            constants::AWS_WEB_IDENTITY_TOKEN_FILE.to_string(),
+            "/tmp/static-web-identity-token".to_string(),
+        );
+        options.insert(
+            constants::AWS_ROLE_ARN.to_string(),
+            "arn:aws:iam::123456789012:role/web-identity-test".to_string(),
+        );
+        resolve_credentials(&options).await.unwrap();
+        assert_eq!(default_chain_builds(), 1);
+    }
 
     #[tokio::test]
     #[serial]

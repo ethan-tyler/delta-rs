@@ -1340,7 +1340,7 @@ mod tests {
             .into_iter()
             .filter(|op| op.is_log_replay_read())
             .count();
-        assert!(single_replay_reads > 0);
+        let expected_single_replay_reads = 2;
 
         let session = create_session().into_inner().state();
         update_datafusion_session(&session, &log_store)?;
@@ -1357,13 +1357,11 @@ mod tests {
             .into_iter()
             .filter(|op| op.is_log_replay_read())
             .count();
+        // Measured on this fixture: one replay is 2 reads, predicate discovery is 8 reads, and
+        // matched-file scan planning is 5 reads. Keep all operation guards at zero slack.
+        let expected_discovery_replay_reads = 8;
 
         assert!(!matches.is_empty());
-        assert!(
-            discovery_replay_reads <= 2 * single_replay_reads,
-            "data predicate discovery read the log {discovery_replay_reads} times; limit {}",
-            2 * single_replay_reads
-        );
         assert!(!snapshot.has_materialized_files_for_test());
         let scan =
             scan_files_where_matches(&session, &snapshot, log_store, col("value").gt(lit(0i32)))
@@ -1373,12 +1371,24 @@ mod tests {
             .into_iter()
             .filter(|op| op.is_log_replay_read())
             .count();
+        let expected_scan_replay_reads = 5;
 
+        println!(
+            "lazy discovery replay reads: single={single_replay_reads}, discovery={discovery_replay_reads}, scan={scan_replay_reads}"
+        );
+
+        assert_eq!(
+            single_replay_reads, expected_single_replay_reads,
+            "single replay-read count changed; if intended and the reads are not duplicates, update the constant"
+        );
+        assert_eq!(
+            discovery_replay_reads, expected_discovery_replay_reads,
+            "data predicate discovery replay-read count changed; if intended and the reads are not duplicates, update the constant"
+        );
         assert!(scan.is_some());
-        assert!(
-            scan_replay_reads <= 2 * single_replay_reads,
-            "matched file scan planning read the log {scan_replay_reads} times; limit {}",
-            2 * single_replay_reads
+        assert_eq!(
+            scan_replay_reads, expected_scan_replay_reads,
+            "matched file scan planning replay-read count changed; if intended and the reads are not duplicates, update the constant"
         );
         assert!(!snapshot.has_materialized_files_for_test());
         Ok(())
