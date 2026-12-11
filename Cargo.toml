@@ -174,3 +174,7 @@ inherits = "release"
 opt-level = 3
 codegen-units = 1
 lto = "thin"
+
+[patch.crates-io]
+buoyant_kernel = { git = "https://github.com/ethan-tyler/delta-kernel-rs", rev = "d71968f7a0d0300a135e0126b21aacad56e24803" }
+buoyant_kernel_engine = { git = "https://github.com/ethan-tyler/delta-kernel-rs", rev = "d71968f7a0d0300a135e0126b21aacad56e24803" }
