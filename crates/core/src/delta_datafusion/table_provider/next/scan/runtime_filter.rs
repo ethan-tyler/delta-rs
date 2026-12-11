@@ -170,6 +170,7 @@ impl RuntimeScanFilePruner {
         // Only the file paths are read
         let scan = snapshot
             .scan_builder()
+            .with_temporal_log_stats_trusted(self.config.temporal_log_stats_trusted)
             .with_predicate(predicate)
             // we don't parse stats beyond what file skipping needs
             .with_stats_materialization(FileStatsMaterialization::query(StatsProjection::none()))

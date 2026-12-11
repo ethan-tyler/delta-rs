@@ -133,6 +133,7 @@ mod datafusion {
     use crate::kernel::ARROW_HANDLER;
     use crate::kernel::scalars::create_escaped_binary_string;
     use crate::kernel::snapshot::ceil_timestamps;
+    use crate::table::config::TablePropertiesExt as _;
 
     impl LogDataHandler<'_> {
         fn pick_stats(&self, column: &Column, stats_field: &'static str) -> Option<ArrayRef> {
@@ -150,6 +151,20 @@ mod datafusion {
             {
                 Expression::column(["partitionValues_parsed", &column.name])
             } else {
+                // Older serialized caches may predate the table's trust policy.
+                if matches!(stats_field, "minValues" | "maxValues")
+                    && !self.table_properties().temporal_log_stats_trusted()
+                    && matches!(
+                        field.data_type(),
+                        DataType::Primitive(
+                            PrimitiveType::Date
+                                | PrimitiveType::Timestamp
+                                | PrimitiveType::TimestampNtz
+                        )
+                    )
+                {
+                    return None;
+                }
                 let physical_name = field.physical_name(self.config.column_mapping_mode());
                 Expression::column(["stats_parsed", stats_field, physical_name])
             };

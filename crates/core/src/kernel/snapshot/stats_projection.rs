@@ -79,6 +79,7 @@ pub(crate) struct FileStatsMaterialization {
     stats_projection: StatsProjection,
     stats_source_policy: StatsSourcePolicy,
     raw_stats_policy: RawStatsPolicy,
+    temporal_min_max_trusted: bool,
 }
 
 impl FileStatsMaterialization {
@@ -90,6 +91,7 @@ impl FileStatsMaterialization {
             stats_projection,
             stats_source_policy: StatsSourcePolicy::ParsedWithJsonFallback,
             raw_stats_policy: RawStatsPolicy::Omit,
+            temporal_min_max_trusted: true,
         }
     }
 
@@ -102,6 +104,7 @@ impl FileStatsMaterialization {
             stats_projection,
             stats_source_policy: StatsSourcePolicy::ParsedWithJsonFallback,
             raw_stats_policy: RawStatsPolicy::Preserve,
+            temporal_min_max_trusted: true,
         }
     }
 
@@ -110,7 +113,17 @@ impl FileStatsMaterialization {
             stats_projection: StatsProjection::none(),
             stats_source_policy: StatsSourcePolicy::None,
             raw_stats_policy: RawStatsPolicy::Omit,
+            temporal_min_max_trusted: true,
         }
+    }
+
+    pub(crate) fn with_temporal_min_max_trusted(mut self, trusted: bool) -> Self {
+        self.temporal_min_max_trusted = trusted;
+        self
+    }
+
+    pub(crate) fn temporal_min_max_trusted(&self) -> bool {
+        self.temporal_min_max_trusted
     }
 
     pub(crate) fn stats_projection(&self) -> &StatsProjection {

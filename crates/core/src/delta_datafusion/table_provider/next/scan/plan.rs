@@ -296,6 +296,7 @@ impl KernelScanPlan {
 
         let scan_builder = snapshot
             .scan_builder()
+            .with_temporal_log_stats_trusted(config.temporal_log_stats_trusted)
             .with_predicate(scan_predicate.clone());
 
         let scan = if contract.kernel_projection.is_some() {

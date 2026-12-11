@@ -256,3 +256,55 @@ let dataframe = ctx.read_table(table.table_provider().await?)?;
 let df = dataframe.filter(col("year").eq(lit(2021)))?.select(vec![col("value")])?;
 df.show().await?;
 ```
+
+## Historical temporal log statistics
+
+Older conversions of Spark LEGACY Parquet files may have recorded hybrid-calendar
+DATE or TIMESTAMP footer bounds as logical Delta statistics. To make delta-rs
+ignore temporal data min/max for an affected table, persist
+`delta-rs.temporalLogStatsTrusted=false` before querying or modifying it:
+
+```rust
+use std::collections::HashMap;
+
+let table = table
+    .set_tbl_properties()
+    .with_properties(HashMap::from([(
+        "delta-rs.temporalLogStatsTrusted".to_string(),
+        "false".to_string(),
+    )]))
+    .await?;
+```
+
+The default is `true`. An optional Rust scan configuration overrides the table
+property for that scan only:
+
+```rust
+use deltalake::delta_datafusion::DeltaScanConfig;
+
+let config = DeltaScanConfig::new().with_temporal_log_stats_trusted(false);
+```
+
+Pass this config to `DeltaScanNext::new(snapshot, config)`. The snapshot scan
+builder also accepts `with_temporal_log_stats_trusted(false)`. Ordinary queries,
+DML and compatibility file-pruning APIs use the persisted property unless a scan
+explicitly overrides it. Set the property for lasting protection across callers.
+The accepted property values are `true` and `false`; malformed values written by
+another tool are treated as untrusted by delta-rs.
+
+When false, temporal data bounds are unknown for Delta-log pruning, optimizer
+statistics and exact-constant substitution. Row counts, null counts,
+non-temporal bounds and logical partition values remain available, including
+DATE/TIMESTAMP partition pruning. Parquet footer, page-index and bloom-filter
+pruning retain their existing behavior and Spark LEGACY safeguards.
+
+This policy does not rewrite existing statistics or change data-file calendar
+rebasing. Raw Add JSON remains available to metadata-copying APIs. Other engines
+may ignore this delta-rs property. Restoring an earlier version preserves a
+current false value, and snapshot refreshes retain the committed property.
+
+Keep the property false until every active file's statistics have been repaired
+from logical values or replaced with verified logical statistics. An OPTIMIZE
+run alone does not establish that every file was rewritten. Only an explicit
+operator action should set the property true after repair; an automatic repair
+command is outside this change.

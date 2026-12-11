@@ -35,11 +35,12 @@ use serde::Serialize;
 use crate::kernel::transaction::{CommitBuilder, CommitProperties};
 use crate::kernel::{
     Action, ActiveAddOptions, Add, AddStatsPolicy, EagerSnapshot, LogicalFileView,
-    ProtocolExt as _, ProtocolInner, Remove, Snapshot, Version, resolve_snapshot,
+    MetadataExt as _, ProtocolExt as _, ProtocolInner, Remove, Snapshot, Version, resolve_snapshot,
 };
 use crate::logstore::with_operation;
 use crate::logstore::{LogStore, LogStoreRef};
 use crate::protocol::DeltaOperation;
+use crate::table::config::{TablePropertiesExt as _, TableProperty};
 use crate::table::state::DeltaTableState;
 use crate::{DeltaResult, DeltaTable, DeltaTableError, ObjectStoreError};
 
@@ -260,7 +261,17 @@ async fn execute(
         deletion_timestamp,
     )
     .await?;
-    let metadata_restored_version = target_snapshot.metadata();
+    let mut metadata_restored_version = target_snapshot.metadata().clone();
+    // Restoring historical metadata must not silently re-enable known unsafe bounds.
+    if !current_snapshot
+        .table_properties()
+        .temporal_log_stats_trusted()
+    {
+        metadata_restored_version = metadata_restored_version.add_config_key(
+            TableProperty::TemporalLogStatsTrusted.as_ref().to_string(),
+            "false".to_string(),
+        )?;
+    }
 
     if !ignore_missing_files {
         check_files_available(log_store.object_store().as_ref(), &files_to_add).await?;
@@ -313,7 +324,7 @@ async fn execute(
     actions.extend(files_to_add.into_iter().map(Action::Add));
     actions.extend(files_to_remove.into_iter().map(Action::Remove));
     // Add the metadata from the restored version to undo e.g. constraint or field metadata changes
-    actions.push(Action::Metadata(metadata_restored_version.clone()));
+    actions.push(Action::Metadata(metadata_restored_version));
 
     let operation = DeltaOperation::Restore {
         version: version_to_restore,

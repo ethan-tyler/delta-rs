@@ -538,6 +538,13 @@ impl ProtocolInner {
 
         for (key, value) in new_properties {
             if let Ok(parsed_key) = key.parse::<TableProperty>() {
+                if parsed_key == TableProperty::TemporalLogStatsTrusted
+                    && value.parse::<bool>().is_err()
+                {
+                    return Err(Error::Generic(format!(
+                        "Invalid {key} value '{value}': expected true or false"
+                    )));
+                }
                 parsed_properties.insert(parsed_key, value.to_string());
             } else if raise_if_not_exists {
                 return Err(Error::Generic(format!(

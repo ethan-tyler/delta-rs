@@ -159,6 +159,7 @@ pub(crate) fn parse_stats_column_with_schema(
     sn: &KernelSnapshot,
     batch: &RecordBatch,
     stats_schema: KernelSchemaRef,
+    temporal_min_max_trusted: bool,
 ) -> DeltaResult<RecordBatch> {
     let partitions_schema = sn.partitions_schema()?;
     let column_mapping_mode = sn.table_configuration().column_mapping_mode();
@@ -168,7 +169,8 @@ pub(crate) fn parse_stats_column_with_schema(
         None,
         partitions_schema.as_ref(),
         column_mapping_mode,
-        &FileStatsMaterialization::compatibility(StatsProjection::full()),
+        &FileStatsMaterialization::compatibility(StatsProjection::full())
+            .with_temporal_min_max_trusted(temporal_min_max_trusted),
     )
 }
 
@@ -207,6 +209,12 @@ fn parse_stats_column_impl(
         stats_arrow_fields,
         stats_materialization,
     )? {
+        // JSON fallback must obey the same policy as kernel pruning and structured output.
+        let stats_array = if stats_materialization.temporal_min_max_trusted() {
+            stats_array
+        } else {
+            without_temporal_bounds(&stats_array)
+        };
         fields.push(Arc::new(Field::new(
             FIELD_STATS_PARSED,
             stats_array.data_type().to_owned(),
@@ -234,6 +242,42 @@ fn parse_stats_column_impl(
         Arc::new(Schema::new(fields)),
         columns,
     )?)
+}
+
+// Preserve every non-bound field and nested struct validity while masking temporal leaves.
+fn without_temporal_bounds(stats: &StructArray) -> Arc<StructArray> {
+    fn mask(array: &ArrayRef) -> ArrayRef {
+        if matches!(
+            array.data_type(),
+            ArrowDataType::Date32 | ArrowDataType::Date64 | ArrowDataType::Timestamp(..)
+        ) {
+            return new_null_array(array.data_type(), array.len());
+        }
+        if let Some(values) = array.as_any().downcast_ref::<StructArray>() {
+            return Arc::new(StructArray::new(
+                values.fields().clone(),
+                values.columns().iter().map(mask).collect(),
+                values.nulls().cloned(),
+            ));
+        }
+        Arc::clone(array)
+    }
+    Arc::new(StructArray::new(
+        stats.fields().clone(),
+        stats
+            .fields()
+            .iter()
+            .zip(stats.columns())
+            .map(|(field, column)| {
+                if matches!(field.name().as_str(), "minValues" | "maxValues") {
+                    mask(column)
+                } else {
+                    Arc::clone(column)
+                }
+            })
+            .collect(),
+        stats.nulls().cloned(),
+    ))
 }
 
 fn materialize_stats_array(
@@ -1296,8 +1340,9 @@ mod tests {
             ),
         ])?);
 
-        let err = parse_stats_column_with_schema(snapshot.inner.as_ref(), &batch, stats_schema)
-            .expect_err("malformed stats JSON should fail partial projection parsing");
+        let err =
+            parse_stats_column_with_schema(snapshot.inner.as_ref(), &batch, stats_schema, true)
+                .expect_err("malformed stats JSON should fail partial projection parsing");
 
         assert!(
             err.to_string().contains("json") || err.to_string().contains("JSON"),
@@ -1317,6 +1362,7 @@ mod tests {
             snapshot.inner.as_ref(),
             &batch,
             snapshot.inner.stats_schema()?,
+            true,
         )?;
         // Keep this guard so cached batches still pass through the kernel evaluator
         // without rebuilding raw `stats` from `ToJson`.

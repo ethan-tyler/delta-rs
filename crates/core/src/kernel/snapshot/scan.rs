@@ -14,6 +14,7 @@ use url::Url;
 use super::MaterializedFiles;
 use super::stats_projection::{FileStatsMaterialization, StatsProjection, StatsSourcePolicy};
 use crate::kernel::{ReceiverStreamBuilder, scan_row_in_eval_for_schema};
+use crate::table::config::TablePropertiesExt as _;
 use crate::{DeltaResult, DeltaTableError};
 
 /// A boxed, `Send`able stream of [`ScanMetadata`] results produced while scanning a snapshot.
@@ -26,6 +27,7 @@ pub struct ScanBuilder {
     schema: Option<SchemaRef>,
     predicate: Option<PredicateRef>,
     stats_materialization: Option<FileStatsMaterialization>,
+    temporal_log_stats_trusted: Option<bool>,
 }
 
 impl ScanBuilder {
@@ -36,6 +38,7 @@ impl ScanBuilder {
             schema: None,
             predicate: None,
             stats_materialization: None,
+            temporal_log_stats_trusted: None,
         }
     }
 
@@ -100,6 +103,15 @@ impl ScanBuilder {
         self
     }
 
+    /// Override temporal Delta-log data min/max trust for this scan.
+    ///
+    /// Without an override, use `delta-rs.temporalLogStatsTrusted`, then true.
+    /// Counts, non-temporal bounds and logical partition values remain available.
+    pub fn with_temporal_log_stats_trusted(mut self, trusted: impl Into<Option<bool>>) -> Self {
+        self.temporal_log_stats_trusted = trusted.into();
+        self
+    }
+
     /// Finalize the builder into a [`Scan`], validating the configured schema and predicate.
     pub fn build(self) -> DeltaResult<Scan> {
         let Self {
@@ -107,6 +119,7 @@ impl ScanBuilder {
             schema,
             predicate,
             stats_materialization,
+            temporal_log_stats_trusted,
         } = self;
 
         let stats_materialization = match stats_materialization {
@@ -118,6 +131,9 @@ impl ScanBuilder {
             )?),
         };
 
+        let trusted = temporal_log_stats_trusted
+            .unwrap_or_else(|| snapshot.table_properties().temporal_log_stats_trusted());
+        let stats_materialization = stats_materialization.with_temporal_min_max_trusted(trusted);
         let inner = build_kernel_scan(snapshot, schema, predicate, Some(&stats_materialization))?;
 
         Ok(Scan::new(Arc::new(inner), stats_materialization))
@@ -171,7 +187,9 @@ fn with_kernel_stats_output(
         },
     };
 
-    builder.with_stats(stats_opts)
+    builder.with_stats(
+        stats_opts.with_temporal_min_max_trusted(materialization.temporal_min_max_trusted()),
+    )
 }
 
 #[cfg(test)]

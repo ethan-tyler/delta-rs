@@ -11,6 +11,7 @@ use std::{
     task::{Context, Poll},
 };
 
+use crate::table::config::TablePropertiesExt as _;
 use arrow_array::RecordBatch;
 use datafusion::{
     common::{ColumnStatistics, Statistics, error::DataFusionErrorBuilder, stats::Precision},
@@ -319,8 +320,16 @@ where
                 };
 
                 // Parse statistics (will skip parsing for unreferenced columns)
-                let parsed_stats =
-                    parse_stats_column_with_schema(snapshot.as_ref(), &scan_files, stats_schema)?;
+                let parsed_stats = parse_stats_column_with_schema(
+                    snapshot.as_ref(),
+                    &scan_files,
+                    stats_schema,
+                    this.scan_config
+                        .temporal_log_stats_trusted
+                        .unwrap_or_else(|| {
+                            snapshot.table_properties().temporal_log_stats_trusted()
+                        }),
+                )?;
 
                 let file_statistics = extract_file_statistics(
                     this.kernel_scan,
@@ -465,7 +474,7 @@ fn extract_precision(data: &Option<StructData>, name: impl AsRef<str>) -> Precis
     if let Some(field_index) = data.as_ref().and_then(|v| v.index_of(name.as_ref())) {
         data.as_ref()
             .map(|v| match to_datafusion_scalar(&v.values()[field_index]) {
-                Ok(df) => Precision::Exact(df),
+                Ok(df) if !df.is_null() => Precision::Exact(df),
                 _ => Precision::Absent,
             })
             .unwrap_or_default()

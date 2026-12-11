@@ -120,12 +120,16 @@ pub enum TableProperty {
 
     /// 'classic' for classic Delta Lake checkpoints. 'v2' for v2 checkpoints.
     CheckpointPolicy,
+
+    /// Whether temporal Delta-log data bounds can be trusted. Defaults to true.
+    TemporalLogStatsTrusted,
 }
 
 #[allow(deprecated)]
 impl AsRef<str> for TableProperty {
     fn as_ref(&self) -> &str {
         match self {
+            Self::TemporalLogStatsTrusted => "delta-rs.temporalLogStatsTrusted",
             Self::AppendOnly => "delta.appendOnly",
             Self::CheckpointInterval => "delta.checkpointInterval",
             Self::AutoOptimizeAutoCompact => "delta.autoOptimize.autoCompact",
@@ -160,6 +164,7 @@ impl FromStr for TableProperty {
 
     fn from_str(s: &str) -> Result<Self, Self::Err> {
         match s {
+            "delta-rs.temporalLogStatsTrusted" => Ok(Self::TemporalLogStatsTrusted),
             "delta.appendOnly" => Ok(Self::AppendOnly),
             "delta.checkpointInterval" => Ok(Self::CheckpointInterval),
             "delta.autoOptimize.autoCompact" => Ok(Self::AutoOptimizeAutoCompact),
@@ -210,6 +215,11 @@ pub const DEFAULT_TARGET_FILE_SIZE: NonZeroU64 = NonZeroU64::new(100 * 1024 * 10
 /// Convenience accessors for reading well-known Delta table properties with their defaults
 /// applied, layered on top of the raw [`TableProperties`] parsed from table metadata.
 pub trait TablePropertiesExt {
+    /// Whether temporal data min/max in the Delta log are trusted (default true).
+    fn temporal_log_stats_trusted(&self) -> bool {
+        true
+    }
+
     /// true for this Delta table to be append-only. If append-only, existing records cannot be
     /// deleted, and existing values cannot be updated. See [append-only tables] in the protocol.
     ///
@@ -252,6 +262,12 @@ pub trait TablePropertiesExt {
 }
 
 impl TablePropertiesExt for TableProperties {
+    fn temporal_log_stats_trusted(&self) -> bool {
+        self.unknown_properties
+            .get(TableProperty::TemporalLogStatsTrusted.as_ref())
+            .is_none_or(|value| value == "true")
+    }
+
     fn append_only(&self) -> bool {
         self.append_only.unwrap_or(false)
     }

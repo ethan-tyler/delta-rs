@@ -87,6 +87,8 @@ pub struct DeltaScanConfigBuilder {
     pub(super) schema: Option<SchemaRef>,
     /// Whether Spark LEGACY Parquet DATE/TIMESTAMP values are rebased while reading
     pub(super) enable_spark_legacy_datetime_rebase: bool,
+    /// Optional override of the table temporal-log-statistics policy.
+    pub(super) temporal_log_stats_trusted: Option<bool>,
 }
 
 impl Default for DeltaScanConfigBuilder {
@@ -98,6 +100,7 @@ impl Default for DeltaScanConfigBuilder {
             enable_parquet_pushdown: true,
             schema: None,
             enable_spark_legacy_datetime_rebase: true,
+            temporal_log_stats_trusted: None,
         }
     }
 }
@@ -148,6 +151,12 @@ impl DeltaScanConfigBuilder {
         self
     }
 
+    /// Override temporal Delta-log data min/max trust for this scan.
+    pub fn with_temporal_log_stats_trusted(mut self, trusted: bool) -> Self {
+        self.temporal_log_stats_trusted = Some(trusted);
+        self
+    }
+
     /// Build a DeltaScanConfig and ensure no column name conflicts occur during downstream processing
     pub fn build(&self, snapshot: &EagerSnapshot) -> DeltaResult<DeltaScanConfig> {
         let file_column_name = if self.include_file_column {
@@ -166,6 +175,7 @@ impl DeltaScanConfigBuilder {
             schema: self.schema.clone(),
             schema_force_view_types: true,
             enable_spark_legacy_datetime_rebase: self.enable_spark_legacy_datetime_rebase,
+            temporal_log_stats_trusted: self.temporal_log_stats_trusted,
         })
     }
 }
@@ -187,6 +197,9 @@ pub struct DeltaScanConfig {
     /// Rebase Spark LEGACY Parquet DATE/TIMESTAMP values while reading, defaults to true.
     #[serde(default = "default_enable_spark_legacy_datetime_rebase")]
     pub enable_spark_legacy_datetime_rebase: bool,
+    /// Override the table temporal-log-statistics policy for this scan only.
+    #[serde(default)]
+    pub temporal_log_stats_trusted: Option<bool>,
 }
 
 const fn default_enable_spark_legacy_datetime_rebase() -> bool {
@@ -209,7 +222,14 @@ impl DeltaScanConfig {
             schema_force_view_types: true,
             schema: None,
             enable_spark_legacy_datetime_rebase: true,
+            temporal_log_stats_trusted: None,
         }
+    }
+
+    /// Override temporal Delta-log data min/max trust for this scan.
+    pub fn with_temporal_log_stats_trusted(mut self, trusted: bool) -> Self {
+        self.temporal_log_stats_trusted = Some(trusted);
+        self
     }
 
     /// Create a config seeded from an active DataFusion [`Session`].
@@ -225,6 +245,7 @@ impl DeltaScanConfig {
             schema_force_view_types: config_options.execution.parquet.schema_force_view_types,
             schema: None,
             enable_spark_legacy_datetime_rebase: true,
+            temporal_log_stats_trusted: None,
         }
     }
 

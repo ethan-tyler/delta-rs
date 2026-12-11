@@ -639,7 +639,14 @@ async fn get_data_scan_plan(
         })
         .collect();
     let to_store_file = |(file_index, mut f): (usize, ScanFileContext)| {
-        if has_deletion_vectors && enable_datetime_rebase {
+        // Untrusted temporal bounds are already unknown; retain their counts and other leaves.
+        if has_deletion_vectors
+            && enable_datetime_rebase
+            && scan_plan
+                .scan
+                .stats_materialization()
+                .temporal_min_max_trusted()
+        {
             // A deletion vector scan converts after decoding (see
             // `DeltaScanExec::with_datetime_rebase`), so it must not receive Delta-log
             // constants for these columns.
@@ -1409,6 +1416,7 @@ impl SchemaAdapter {
 
 #[cfg(test)]
 mod tests {
+    mod temporal_trust;
     use arrow::array::AsArray;
     use arrow_array::{Array, ArrayRef};
     use arrow_array::{
