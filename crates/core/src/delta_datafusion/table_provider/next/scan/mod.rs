@@ -3893,6 +3893,12 @@ mod tests {
 
     #[tokio::test]
     async fn test_spark_legacy_date_with_name_column_mapping() -> TestResult {
+        use datafusion::physical_expr::expressions::{BinaryExpr, DynamicFilterPhysicalExpr, lit};
+        use datafusion::physical_optimizer::{
+            PhysicalOptimizerRule, filter_pushdown::FilterPushdown,
+        };
+        use datafusion::physical_plan::filter::FilterExec;
+
         let store_url = Url::parse("memory:///")?;
         let log_store =
             crate::logstore::logstore_for(&store_url, crate::logstore::StorageConfig::default())?;
@@ -3961,6 +3967,263 @@ mod tests {
             ],
             &batches
         );
+        for pushdown in [false, true] {
+            session
+                .state_ref()
+                .write()
+                .config_mut()
+                .options_mut()
+                .execution
+                .parquet
+                .pushdown_filters = pushdown;
+            for query in [
+                "SELECT CAST(d AS STRING) AS d FROM legacy_rebase ORDER BY d LIMIT 1",
+                "SELECT CAST(d AS STRING) AS d FROM (VALUES (DATE '0001-01-01'), (DATE '1000-01-01')) build(k) INNER JOIN legacy_rebase ON build.k = d",
+            ] {
+                let plan = session.sql(query).await?.create_physical_plan().await?;
+                let (dynamic, _) = dynamic_filter_plan_state(&plan)?;
+                assert_eq!(dynamic, 1, "{plan:?}");
+                let batches = collect(plan, session.task_ctx()).await?;
+                assert_batches_sorted_eq!(
+                    [
+                        "+------------+",
+                        "| d          |",
+                        "+------------+",
+                        "| 0001-01-01 |",
+                        "+------------+",
+                    ],
+                    &batches
+                );
+            }
+            let input = session
+                .sql("SELECT d FROM legacy_rebase")
+                .await?
+                .create_physical_plan()
+                .await?;
+            let column: Arc<dyn PhysicalExpr> =
+                Arc::new(Column::new("d", input.schema().index_of("d")?));
+            let producer = Arc::new(DynamicFilterPhysicalExpr::new(
+                vec![Arc::clone(&column)],
+                lit(true),
+            ));
+            let filtered: Arc<dyn ExecutionPlan> =
+                Arc::new(FilterExec::try_new(producer.clone(), input)?);
+            let plan =
+                FilterPushdown::new().optimize(filtered, session.state().config().options())?;
+            assert_eq!(dynamic_filter_plan_state(&plan)?, (1, true));
+            producer.update(Arc::new(BinaryExpr::new(
+                column,
+                datafusion::logical_expr::Operator::Eq,
+                lit(ScalarValue::Date32(Some(-719_162))),
+            )))?;
+            let batches = collect(plan, session.task_ctx()).await?;
+            assert_batches_sorted_eq!(
+                [
+                    "+------------+",
+                    "| d          |",
+                    "+------------+",
+                    "| 0001-01-01 |",
+                    "+------------+",
+                ],
+                &batches
+            );
+        }
+        Ok(())
+    }
+
+    fn dynamic_filter_plan_state(plan: &Arc<dyn ExecutionPlan>) -> TestResult<(usize, bool)> {
+        use datafusion::physical_expr::{DynamicFilterTracking, utils::split_conjunction};
+        let mut dynamic = 0;
+        let mut retained = false;
+        plan.apply(|node| {
+            retained |= node
+                .downcast_ref::<datafusion::physical_plan::filter::FilterExec>()
+                .is_some();
+            if let Some(source) = node.downcast_ref::<DataSourceExec>()
+                && let Some((_, source)) = source.downcast_to_file_source::<ParquetSource>()
+                && let Some(predicate) = source.filter()
+            {
+                dynamic += split_conjunction(&predicate)
+                    .iter()
+                    .filter(|expr| DynamicFilterTracking::classify(expr).contains_dynamic_filter())
+                    .count();
+            }
+            Ok(datafusion::common::tree_node::TreeNodeRecursion::Continue)
+        })?;
+        Ok((dynamic, retained))
+    }
+
+    #[tokio::test]
+    async fn test_dynamic_filter_guard_column_mapping_prunes_row_groups() -> TestResult {
+        use serde_json::json;
+
+        let table = crate::DeltaTable::new_in_memory();
+        let log_store = table.log_store();
+        let store = log_store.object_store();
+        let arrow_field = |name: &str, data_type: DataType, id: i32| {
+            Field::new(name, data_type, true).with_metadata(std::collections::HashMap::from([(
+                parquet::arrow::PARQUET_FIELD_ID_META_KEY.into(),
+                id.to_string(),
+            )]))
+        };
+        let inner = Arc::new(arrow_field("storage_inner", DataType::Int64, 4));
+        let schema = Arc::new(Schema::new(vec![
+            arrow_field("storage_b", DataType::Int64, 2),
+            arrow_field("b", DataType::Int64, 1),
+            arrow_field(
+                "storage_payload",
+                DataType::Struct(vec![Arc::clone(&inner)].into()),
+                3,
+            ),
+        ]));
+        let batch = RecordBatch::try_new(
+            Arc::clone(&schema),
+            vec![
+                Arc::new(Int64Array::from_iter_values((0..4000).map(|value| -value))),
+                Arc::new(Int64Array::from_iter_values(0..4000)),
+                Arc::new(StructArray::from(vec![(
+                    inner,
+                    Arc::new(Int64Array::from_iter_values(100..4100)) as ArrayRef,
+                )])),
+            ],
+        )?;
+        let properties = WriterProperties::builder()
+            .set_max_row_group_row_count(Some(100))
+            .build();
+        let mut writer = ArrowWriter::try_new(Vec::new(), schema, Some(properties))?;
+        writer.write(&batch)?;
+        let bytes = writer.into_inner()?;
+        let field = |name: &str, data_type: serde_json::Value, id: i32, physical: &str| {
+            json!({
+                "name": name, "type": data_type, "nullable": true,
+                "metadata": {"delta.columnMapping.id": id, "delta.columnMapping.physicalName": physical}
+            })
+        };
+        let logical = json!({"type":"struct", "fields":[
+            field("a", json!("long"), 1, "b"),
+            field("b", json!("long"), 2, "storage_b"),
+            field("payload", json!({"type":"struct","fields":[field("inner", json!("long"), 4, "storage_inner")]}), 3, "storage_payload"),
+            field("p", json!("long"), 5, "storage_p"),
+        ]});
+        let actions = [
+            json!({"protocol":{"minReaderVersion":2,"minWriterVersion":5}}),
+            json!({"metaData":{
+                "id":"7dfc0000-0000-0000-0000-000000000001", "format":{"provider":"parquet","options":{}},
+                "schemaString":logical.to_string(), "partitionColumns":["p"],
+                "configuration":{"delta.columnMapping.mode":"name","delta.columnMapping.maxColumnId":"5"}
+            }}),
+            json!({"add":{"path":"ranges.parquet","partitionValues":{"storage_p":"7"},"size":bytes.len(),"modificationTime":0,"dataChange":true}}),
+        ];
+        store
+            .put(&Path::from("ranges.parquet"), bytes.into())
+            .await?;
+        let log = actions
+            .iter()
+            .map(ToString::to_string)
+            .collect::<Vec<_>>()
+            .join("\n");
+        store
+            .put(
+                &Path::from("_delta_log/00000000000000000000.json"),
+                log.into_bytes().into(),
+            )
+            .await?;
+        let snapshot = Snapshot::try_new(&log_store, None).await?;
+        let provider = crate::delta_datafusion::table_provider::next::DeltaScan::builder()
+            .with_snapshot(snapshot.clone())
+            .with_log_store(Arc::clone(&log_store))
+            .await?;
+        let fixture = SparkLegacyRebaseFixture {
+            provider,
+            store_url: log_store.root_url().clone(),
+            store,
+            snapshot,
+            log_store,
+        };
+        for pushdown in [false, true] {
+            let session = fixture.session(&std::collections::HashMap::from([
+                (
+                    "datafusion.execution.parquet.pushdown_filters".into(),
+                    pushdown.to_string(),
+                ),
+                ("datafusion.execution.target_partitions".into(), "1".into()),
+                ("datafusion.execution.batch_size".into(), "64".into()),
+                (
+                    "datafusion.optimizer.repartition_joins".into(),
+                    "false".into(),
+                ),
+            ]))?;
+            let nested = session.sql(r#"SELECT payload.inner AS "inner" FROM legacy_rebase ORDER BY payload.inner DESC LIMIT 2"#).await?.create_physical_plan().await?;
+            assert_eq!(dynamic_filter_plan_state(&nested)?.0, 1);
+            let batches = collect(nested, session.task_ctx()).await?;
+            assert_batches_sorted_eq!(
+                [
+                    "+-------+",
+                    "| inner |",
+                    "+-------+",
+                    "| 4098  |",
+                    "| 4099  |",
+                    "+-------+"
+                ],
+                &batches
+            );
+            let collision = session.sql("SELECT a, b, payload.inner AS nested, CAST(p AS BIGINT) AS part FROM legacy_rebase WHERE a >= 3998 ORDER BY a").await?.collect().await?;
+            assert_batches_sorted_eq!(
+                [
+                    "+------+-------+--------+------+",
+                    "| a    | b     | nested | part |",
+                    "+------+-------+--------+------+",
+                    "| 3998 | -3998 | 4098   | 7    |",
+                    "| 3999 | -3999 | 4099   | 7    |",
+                    "+------+-------+--------+------+",
+                ],
+                &collision
+            );
+            let topk = session
+                .sql("SELECT a FROM legacy_rebase ORDER BY a LIMIT 2")
+                .await?
+                .create_physical_plan()
+                .await?;
+            assert_eq!(dynamic_filter_plan_state(&topk)?.0, 1);
+            let batches = collect(Arc::clone(&topk), session.task_ctx()).await?;
+            assert_batches_sorted_eq!(
+                ["+---+", "| a |", "+---+", "| 0 |", "| 1 |", "+---+"],
+                &batches
+            );
+            let plan = session.sql("SELECT a FROM (VALUES (CAST(3998 AS BIGINT)), (CAST(3999 AS BIGINT))) build(k) INNER JOIN legacy_rebase ON build.k = a")
+                .await?.create_physical_plan().await?;
+            assert_eq!(dynamic_filter_plan_state(&plan)?.0, 1);
+            let batches = collect(Arc::clone(&plan), session.task_ctx()).await?;
+            assert_batches_sorted_eq!(
+                [
+                    "+------+", "| a    |", "+------+", "| 3998 |", "| 3999 |", "+------+"
+                ],
+                &batches
+            );
+            let mut groups = 0;
+            let mut rows = 0;
+            for predicate_plan in [&topk, &plan] {
+                predicate_plan.apply(|node| {
+                    if let Some(metrics) = node.metrics() {
+                        groups += metrics
+                            .sum_by_name("row_groups_pruned_dynamic_filter")
+                            .map(|value| value.as_usize())
+                            .unwrap_or_default();
+                        rows += metrics
+                            .sum_by_name("pushdown_rows_pruned")
+                            .map(|value| value.as_usize())
+                            .unwrap_or_default();
+                    }
+                    Ok(datafusion::common::tree_node::TreeNodeRecursion::Continue)
+                })?;
+            }
+            assert!(groups > 0, "dynamic row-group pruning did not run");
+            if pushdown {
+                assert!(rows > 0);
+            } else {
+                assert_eq!(rows, 0);
+            }
+        }
         Ok(())
     }
 

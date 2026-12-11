@@ -1867,58 +1867,197 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_column_mapping_topk_dynamic_filter_stays_above_scan() -> TestResult {
+    async fn test_column_mapping_topk_dynamic_filter_reaches_parquet() -> TestResult {
         let mut table = open_fs_path("../test/tests/data/column_mapping");
         table.load().await?;
-        let mut expected_ids = None;
-
         for pushdown_filters in [false, true] {
-            let session = Arc::new(create_session().into_inner());
-            session
-                .state_ref()
-                .write()
-                .config_mut()
-                .options_mut()
-                .execution
-                .parquet
-                .pushdown_filters = pushdown_filters;
-            let provider = table
+            for descending in [false, true] {
+                let session = Arc::new(create_session().into_inner());
+                session
+                    .state_ref()
+                    .write()
+                    .config_mut()
+                    .options_mut()
+                    .execution
+                    .parquet
+                    .pushdown_filters = pushdown_filters;
+                let provider = table
+                    .table_provider()
+                    .with_session(Arc::new(session.state()))
+                    .await?;
+                session.register_table("column_mapped", provider)?;
+
+                let order = if descending { "DESC" } else { "ASC" };
+                let query = format!(
+                    "SELECT new_int FROM column_mapped WHERE letter = 'a' ORDER BY new_int {order} LIMIT 3"
+                );
+                session
+                    .state_ref()
+                    .write()
+                    .config_mut()
+                    .options_mut()
+                    .optimizer
+                    .enable_topk_dynamic_filter_pushdown = false;
+                let expected = session.sql(&query).await?.collect().await?;
+                session
+                    .state_ref()
+                    .write()
+                    .config_mut()
+                    .options_mut()
+                    .optimizer
+                    .enable_topk_dynamic_filter_pushdown = true;
+                let plan = session.sql(&query).await?.create_physical_plan().await?;
+                let mut visitor = ParquetPredicateVisitor::default();
+                visit_execution_plan(plan.as_ref(), &mut visitor)?;
+
+                assert_eq!(visitor.dynamic_filter_conjuncts, 1);
+
+                let batches = datafusion::physical_plan::collect(plan, session.task_ctx()).await?;
+                let ids = batches
+                    .iter()
+                    .flat_map(|batch| {
+                        batch
+                            .column(0)
+                            .as_primitive::<Int64Type>()
+                            .values()
+                            .iter()
+                            .copied()
+                    })
+                    .collect::<Vec<_>>();
+                let expected = expected
+                    .iter()
+                    .flat_map(|batch| {
+                        batch
+                            .column(0)
+                            .as_primitive::<Int64Type>()
+                            .values()
+                            .iter()
+                            .copied()
+                    })
+                    .collect::<Vec<_>>();
+                assert_eq!(ids, expected);
+                if descending {
+                    assert_eq!(ids, [692, 692, 604]);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_dynamic_filter_guard_hash_join_mapped_and_ordinary() -> TestResult {
+        let ordinary = create_in_memory_id_table_with_rows((0..1000).collect()).await?;
+        let mut mapped = open_fs_path("../test/tests/data/column_mapping");
+        mapped.load().await?;
+        for (table, column) in [(&mapped, "new_int"), (&ordinary, "id")] {
+            for pushdown_filters in [false, true] {
+                for use_inlist in [false, true] {
+                    let session = Arc::new(create_session().into_inner());
+                    {
+                        let state_ref = session.state_ref();
+                        let mut state = state_ref.write();
+                        let options = state.config_mut().options_mut();
+                        options.execution.parquet.pushdown_filters = pushdown_filters;
+                        options.optimizer.repartition_joins = false;
+                        if !use_inlist {
+                            options
+                                .optimizer
+                                .hash_join_inlist_pushdown_max_distinct_values = 0;
+                        }
+                    }
+                    session.register_table(
+                        "probe",
+                        table
+                            .table_provider()
+                            .with_session(Arc::new(session.state()))
+                            .await?,
+                    )?;
+                    let query = format!(
+                        "SELECT probe.{column} FROM (VALUES (CAST(604 AS BIGINT)), (CAST(692 AS BIGINT))) AS build(k) INNER JOIN probe ON build.k = probe.{column}"
+                    );
+                    session
+                        .state_ref()
+                        .write()
+                        .config_mut()
+                        .options_mut()
+                        .optimizer
+                        .enable_join_dynamic_filter_pushdown = false;
+                    let baseline_plan = session.sql(&query).await?.create_physical_plan().await?;
+                    let mut baseline_visitor = ParquetPredicateVisitor::default();
+                    visit_execution_plan(baseline_plan.as_ref(), &mut baseline_visitor)?;
+                    assert_eq!(baseline_visitor.dynamic_filter_conjuncts, 0);
+                    let baseline =
+                        datafusion::physical_plan::collect(baseline_plan, session.task_ctx())
+                            .await?;
+                    session
+                        .state_ref()
+                        .write()
+                        .config_mut()
+                        .options_mut()
+                        .optimizer
+                        .enable_join_dynamic_filter_pushdown = true;
+                    let plan = session.sql(&query).await?.create_physical_plan().await?;
+                    let mut visitor = ParquetPredicateVisitor::default();
+                    visit_execution_plan(plan.as_ref(), &mut visitor)?;
+                    assert_eq!(visitor.dynamic_filter_conjuncts, 1, "{plan:?}");
+                    let actual =
+                        datafusion::physical_plan::collect(plan, session.task_ctx()).await?;
+                    let values = |batches: &[RecordBatch]| {
+                        let mut values = batches
+                            .iter()
+                            .flat_map(|batch| {
+                                batch
+                                    .column(0)
+                                    .as_primitive::<Int64Type>()
+                                    .values()
+                                    .iter()
+                                    .copied()
+                            })
+                            .collect::<Vec<_>>();
+                        values.sort_unstable();
+                        values
+                    };
+                    assert_eq!(values(&actual), values(&baseline));
+                    assert!(!values(&actual).is_empty());
+                }
+            }
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_dynamic_filter_guard_respects_producer_gates() -> TestResult {
+        let table = create_in_memory_id_table_with_rows((0..100).collect()).await?;
+        let session = Arc::new(create_session().into_inner());
+        session.register_table(
+            "probe",
+            table
                 .table_provider()
                 .with_session(Arc::new(session.state()))
-                .await?;
-            session.register_table("column_mapped", provider)?;
-
-            let plan = session
-                .sql(
-                    "SELECT new_int FROM column_mapped \
-                     WHERE letter = 'a' ORDER BY new_int DESC LIMIT 3",
-                )
-                .await?
-                .create_physical_plan()
-                .await?;
+                .await?,
+        )?;
+        for (enabled, query) in [
+            (true, "SELECT id FROM probe ORDER BY id"),
+            (
+                true,
+                "SELECT id FROM (VALUES (CAST(1 AS BIGINT)), (CAST(2 AS BIGINT))) build(k) FULL OUTER JOIN probe ON build.k = id",
+            ),
+            (false, "SELECT id FROM probe ORDER BY id LIMIT 1"),
+            (
+                false,
+                "SELECT id FROM (VALUES (CAST(1 AS BIGINT)), (CAST(2 AS BIGINT))) build(k) INNER JOIN probe ON build.k = id",
+            ),
+        ] {
+            session.state_ref().write().config_mut().options_mut().set(
+                "datafusion.optimizer.enable_dynamic_filter_pushdown",
+                &enabled.to_string(),
+            )?;
+            let plan = session.sql(query).await?.create_physical_plan().await?;
             let mut visitor = ParquetPredicateVisitor::default();
             visit_execution_plan(plan.as_ref(), &mut visitor)?;
-
-            assert_eq!(visitor.dynamic_filter_conjuncts, 0);
-
+            assert_eq!(visitor.dynamic_filter_conjuncts, 0, "{query}");
             let batches = datafusion::physical_plan::collect(plan, session.task_ctx()).await?;
-            let ids = batches
-                .iter()
-                .flat_map(|batch| {
-                    batch
-                        .column(0)
-                        .as_primitive::<Int64Type>()
-                        .values()
-                        .iter()
-                        .copied()
-                })
-                .collect::<Vec<_>>();
-            assert_eq!(ids, [692, 692, 604]);
-            if let Some(expected) = &expected_ids {
-                assert_eq!(&ids, expected);
-            } else {
-                expected_ids = Some(ids);
-            }
+            assert!(batches.iter().map(RecordBatch::num_rows).sum::<usize>() > 0);
         }
         Ok(())
     }

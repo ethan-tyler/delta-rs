@@ -10,7 +10,7 @@ use std::task::{Context, Poll};
 
 use arrow::array::{RecordBatch, StringArray};
 use arrow::compute::filter_record_batch;
-use arrow::datatypes::{FieldRef, Schema, SchemaRef, UInt16Type};
+use arrow::datatypes::{DataType, FieldRef, Fields, Schema, SchemaRef, UInt16Type};
 use arrow_array::StringViewArray;
 use arrow_array::{Array, ArrayRef, BooleanArray, UInt64Array};
 use datafusion::common::config::ConfigOptions;
@@ -509,6 +509,10 @@ impl DeltaScanExec {
     /// on those columns must stay bound to this exec's output schema; rewriting them
     /// against the Parquet child can turn them into null literals and drop rows.
     fn references_delta_materialized_column(&self, filter: &Arc<dyn PhysicalExpr>) -> bool {
+        let mapped = self
+            .scan_plan
+            .table_configuration()
+            .is_feature_enabled(&TableFeature::ColumnMapping);
         let input_schema = self.input.schema();
         collect_columns(filter).iter().any(|column| {
             if self.file_id_column.as_deref() == Some(column.name()) {
@@ -524,12 +528,197 @@ impl DeltaScanExec {
                 return true;
             }
             self.scan_plan
-                .contract
-                .result_schema
-                .field_with_name(column.name())
-                .is_ok()
-                && input_schema.field_with_name(column.name()).is_err()
+                .table_configuration()
+                .metadata()
+                .partition_columns()
+                .iter()
+                .any(|name| name == column.name())
+                || (!mapped
+                    && self
+                        .scan_plan
+                        .contract
+                        .result_schema
+                        .field_with_name(column.name())
+                        .is_ok()
+                    && input_schema.field_with_name(column.name()).is_err())
         })
+    }
+
+    fn dynamic_filter_mapping_is_safe(
+        &self,
+        filter: &Arc<dyn PhysicalExpr>,
+        adapted: &Arc<dyn PhysicalExpr>,
+    ) -> bool {
+        let logical = &self.scan_plan.contract.result_schema;
+        let physical = self.input.schema();
+        let mapped = self
+            .scan_plan
+            .table_configuration()
+            .is_feature_enabled(&TableFeature::ColumnMapping);
+        let mut targets = datafusion::common::HashSet::new();
+        for column in collect_columns(filter) {
+            let Some(field) = logical
+                .fields()
+                .get(column.index())
+                .filter(|field| field.name() == column.name())
+            else {
+                return false;
+            };
+            let Some((index, target)) =
+                Self::pushdown_field(field, logical.fields(), physical.fields(), mapped)
+            else {
+                return false;
+            };
+            if !Self::pushdown_types_match(field.data_type(), target.data_type(), mapped)
+                || !targets.insert(Column::new(target.name(), index))
+            {
+                return false;
+            }
+        }
+        targets == collect_columns(adapted)
+            && filter.data_type(logical).is_ok_and(|data_type| {
+                adapted
+                    .data_type(&physical)
+                    .is_ok_and(|adapted_type| data_type == adapted_type)
+            })
+    }
+
+    fn pushdown_field<'a>(
+        field: &FieldRef,
+        logical: &Fields,
+        physical: &'a Fields,
+        mapped: bool,
+    ) -> Option<(usize, &'a FieldRef)> {
+        let field_id = Self::pushdown_field_id;
+        let id = mapped.then(|| field_id(field)).flatten();
+        if mapped
+            && (id.is_none() || logical.iter().filter(|field| field_id(field) == id).count() != 1)
+        {
+            return None;
+        }
+        if logical
+            .iter()
+            .filter(|other| other.name() == field.name())
+            .count()
+            != 1
+        {
+            return None;
+        }
+        let mut matches = physical.iter().enumerate().filter(|(_, candidate)| {
+            if mapped {
+                field_id(candidate) == id
+            } else {
+                candidate.name() == field.name()
+            }
+        });
+        let target = matches.next()?;
+        if matches.next().is_some()
+            || physical
+                .iter()
+                .filter(|other| other.name() == target.1.name())
+                .count()
+                != 1
+        {
+            return None;
+        }
+        Some(target)
+    }
+
+    fn pushdown_field_id(field: &FieldRef) -> Option<i32> {
+        let metadata = field.metadata();
+        let parquet_id = metadata.get(parquet::arrow::PARQUET_FIELD_ID_META_KEY);
+        let delta_id = metadata.get("delta.columnMapping.id");
+        let parse = |id: &String| id.parse::<i32>().ok().filter(|id| *id > 0);
+        match (parquet_id, delta_id) {
+            (Some(parquet), Some(delta)) if parse(parquet) != parse(delta) => None,
+            _ => parse(parquet_id.or(delta_id)?),
+        }
+    }
+
+    fn with_pushdown_field_ids(field: &FieldRef) -> FieldRef {
+        let data_type = match field.data_type() {
+            DataType::Struct(fields) => {
+                DataType::Struct(fields.iter().map(Self::with_pushdown_field_ids).collect())
+            }
+            DataType::List(child) => DataType::List(Self::with_pushdown_field_ids(child)),
+            DataType::LargeList(child) => DataType::LargeList(Self::with_pushdown_field_ids(child)),
+            DataType::ListView(child) => DataType::ListView(Self::with_pushdown_field_ids(child)),
+            DataType::LargeListView(child) => {
+                DataType::LargeListView(Self::with_pushdown_field_ids(child))
+            }
+            DataType::FixedSizeList(child, size) => {
+                DataType::FixedSizeList(Self::with_pushdown_field_ids(child), *size)
+            }
+            DataType::Map(child, sorted) => {
+                DataType::Map(Self::with_pushdown_field_ids(child), *sorted)
+            }
+            other => other.clone(),
+        };
+        let mut field_copy = field.as_ref().clone().with_data_type(data_type);
+        if let Some(id) = Self::pushdown_field_id(field) {
+            field_copy
+                .metadata_mut()
+                .insert(parquet::arrow::PARQUET_FIELD_ID_META_KEY, id.to_string());
+        }
+        Arc::new(field_copy)
+    }
+
+    fn pushdown_types_match(logical: &DataType, physical: &DataType, mapped: bool) -> bool {
+        match (logical, physical) {
+            (DataType::Struct(logical), DataType::Struct(physical)) => {
+                let mut targets = HashSet::new();
+                logical.iter().all(|field| {
+                    Self::pushdown_field(field, logical, physical, mapped).is_some_and(
+                        |(index, target)| {
+                            targets.insert(index)
+                                && Self::pushdown_types_match(
+                                    field.data_type(),
+                                    target.data_type(),
+                                    mapped,
+                                )
+                        },
+                    )
+                })
+            }
+            (DataType::List(logical), DataType::List(physical))
+            | (DataType::LargeList(logical), DataType::LargeList(physical))
+            | (DataType::ListView(logical), DataType::ListView(physical))
+            | (DataType::LargeListView(logical), DataType::LargeListView(physical)) => {
+                Self::pushdown_types_match(logical.data_type(), physical.data_type(), mapped)
+            }
+            (
+                DataType::FixedSizeList(logical, logical_size),
+                DataType::FixedSizeList(physical, physical_size),
+            ) => {
+                logical_size == physical_size
+                    && Self::pushdown_types_match(logical.data_type(), physical.data_type(), mapped)
+            }
+            (DataType::Map(logical, logical_sorted), DataType::Map(physical, physical_sorted)) => {
+                match (logical.data_type(), physical.data_type()) {
+                    (DataType::Struct(logical), DataType::Struct(physical)) => {
+                        logical_sorted == physical_sorted
+                            && logical.len() == 2
+                            && physical.len() == 2
+                            && logical.iter().zip(physical).all(|(logical, physical)| {
+                                Self::pushdown_types_match(
+                                    logical.data_type(),
+                                    physical.data_type(),
+                                    mapped,
+                                )
+                            })
+                    }
+                    _ => false,
+                }
+            }
+            _ => logical == physical,
+        }
+    }
+
+    fn unsupported_child_filter() -> Arc<dyn PhysicalExpr> {
+        Arc::new(Column::new(
+            DELTA_MATERIALIZED_PUSHDOWN_SENTINEL,
+            usize::MAX,
+        ))
     }
 }
 
@@ -778,59 +967,58 @@ impl ExecutionPlan for DeltaScanExec {
             ));
         }
 
-        // Parent filters are bound against the logical output schema. Keep all filters at this
-        // boundary for column-mapped tables until dynamic-filter rewriting across renamed columns
-        // has dedicated correctness coverage.
-        if self
+        let column_mapping = self
             .scan_plan
             .table_configuration()
-            .is_feature_enabled(&TableFeature::ColumnMapping)
-        {
-            return Ok(FilterDescription::all_unsupported(
-                &parent_filters,
-                &self.children(),
-            ));
-        }
+            .is_feature_enabled(&TableFeature::ColumnMapping);
         let parquet_source_predicates = self.parquet_source_predicates();
 
         let adapter_factory = DeltaPhysicalExprAdapterFactory;
+        let logical_schema = if column_mapping {
+            Arc::new(Schema::new_with_metadata(
+                self.scan_plan
+                    .contract
+                    .result_schema
+                    .fields()
+                    .iter()
+                    .map(Self::with_pushdown_field_ids)
+                    .collect::<Fields>(),
+                self.scan_plan.contract.result_schema.metadata().clone(),
+            ))
+        } else {
+            Arc::clone(&self.scan_plan.contract.result_schema)
+        };
         let adapted_filters = adapter_factory
-            .create(
-                Arc::clone(&self.scan_plan.contract.result_schema),
-                self.input.schema(),
-            )
-            .and_then(|adapter| {
+            .create(logical_schema, self.input.schema())
+            .map(|adapter| {
                 parent_filters
                     .iter()
                     .map(|filter| {
-                        if self.references_delta_materialized_column(filter) {
-                            // DataFusion has no public API for mixed parent filter support.
-                            // Pass an impossible child column to `from_children`; DataFusion
-                            // reports this parent filter as unsupported.
-                            Ok(Arc::new(Column::new(
-                                DELTA_MATERIALIZED_PUSHDOWN_SENTINEL,
-                                usize::MAX,
-                            )) as Arc<dyn PhysicalExpr>)
+                        let dynamic =
+                            DynamicFilterTracking::classify(filter).contains_dynamic_filter();
+                        if self.references_delta_materialized_column(filter)
+                            || (column_mapping && !dynamic)
+                        {
+                            return Self::unsupported_child_filter();
+                        }
+                        let Ok(adapted) = adapter.rewrite(Arc::clone(filter)) else {
+                            return Self::unsupported_child_filter();
+                        };
+                        let supported = if dynamic {
+                            self.dynamic_filter_mapping_is_safe(filter, &adapted)
                         } else {
-                            let contains_dynamic_filter =
-                                DynamicFilterTracking::classify(filter).contains_dynamic_filter();
-                            let adapted = adapter.rewrite(Arc::clone(filter))?;
-                            if !contains_dynamic_filter
-                                && Self::predicate_is_already_attached(
-                                    &adapted,
-                                    &parquet_source_predicates,
-                                )
-                            {
-                                Ok(Arc::new(Column::new(
-                                    DELTA_MATERIALIZED_PUSHDOWN_SENTINEL,
-                                    usize::MAX,
-                                )) as Arc<dyn PhysicalExpr>)
-                            } else {
-                                Ok(adapted)
-                            }
+                            !Self::predicate_is_already_attached(
+                                &adapted,
+                                &parquet_source_predicates,
+                            )
+                        };
+                        if supported {
+                            adapted
+                        } else {
+                            Self::unsupported_child_filter()
                         }
                     })
-                    .collect::<Result<Vec<_>>>()
+                    .collect::<Vec<_>>()
             });
 
         match adapted_filters {
@@ -848,16 +1036,18 @@ impl ExecutionPlan for DeltaScanExec {
         child_pushdown_result: ChildPushdownResult,
         _config: &ConfigOptions,
     ) -> Result<FilterPushdownPropagation<Arc<dyn ExecutionPlan>>> {
-        let input_schema = self.input.schema();
+        let logical_schema = &self.scan_plan.contract.result_schema;
         let filters = child_pushdown_result
             .parent_filters
             .iter()
             .map(|result| {
                 let references_rebased_column = self.rebases_datetimes
                     && collect_columns(&result.filter).iter().any(|column| {
-                        input_schema
-                            .field_with_name(column.name())
-                            .is_ok_and(|field| {
+                        logical_schema
+                            .fields()
+                            .get(column.index())
+                            .filter(|field| field.name() == column.name())
+                            .is_some_and(|field| {
                                 rebase::data_type_contains_rebaseable_datetime(field.data_type())
                             })
                     });
@@ -1265,7 +1455,7 @@ mod tests {
     use std::sync::Arc;
 
     use arrow::array::AsArray;
-    use arrow::datatypes::{DataType, Field, Schema, UInt64Type};
+    use arrow::datatypes::{DataType, Field, Fields, Schema, UInt64Type};
     use arrow_array::Array;
     use arrow_array::ArrayAccessor;
     use datafusion::{
@@ -1675,15 +1865,20 @@ mod tests {
 
         let description = exec.gather_filters_for_pushdown(
             FilterPushdownPhase::Post,
-            vec![file_id_filter, id_filter],
+            vec![
+                file_id_filter,
+                id_filter,
+                placeholder(vec![Arc::new(Column::new("unknown", 100))]),
+            ],
             session.state().config().options(),
         )?;
 
         let child_filters = description.parent_filters();
         assert_eq!(child_filters.len(), 1);
-        assert_eq!(child_filters[0].len(), 2);
+        assert_eq!(child_filters[0].len(), 3);
         assert!(matches!(child_filters[0][0].discriminant, PushedDown::No));
         assert!(matches!(child_filters[0][1].discriminant, PushedDown::Yes));
+        assert!(matches!(child_filters[0][2].discriminant, PushedDown::No));
 
         Ok(())
     }
@@ -1723,7 +1918,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_gather_filters_for_pushdown_skips_column_mapping_parent_filters() -> TestResult {
+    async fn test_gather_filters_for_pushdown_splits_column_mapping_parent_filters() -> TestResult {
         let mut table = open_fs_path("../test/tests/data/table_with_column_mapping");
         table.load().await?;
 
@@ -1755,8 +1950,323 @@ mod tests {
         assert_eq!(child_filters.len(), 1);
         assert_eq!(child_filters[0].len(), 2);
         assert!(matches!(child_filters[0][0].discriminant, PushedDown::No));
-        assert!(matches!(child_filters[0][1].discriminant, PushedDown::No));
+        assert!(matches!(child_filters[0][1].discriminant, PushedDown::Yes));
 
+        let batches = collect(Arc::clone(&exec.input), session.task_ctx()).await?;
+        child_filters[0][1].predicate.evaluate(&batches[0])?;
+
+        Ok(())
+    }
+
+    fn mapped_field(name: &str, data_type: DataType, id: i32) -> Field {
+        Field::new(name, data_type, true).with_metadata(std::collections::HashMap::from([(
+            parquet::arrow::PARQUET_FIELD_ID_META_KEY.to_string(),
+            id.to_string(),
+        )]))
+    }
+
+    fn logical_mapped_field(field: &FieldRef) -> FieldRef {
+        let data_type = match field.data_type() {
+            DataType::Struct(fields) => {
+                DataType::Struct(fields.iter().map(logical_mapped_field).collect())
+            }
+            other => other.clone(),
+        };
+        let mut field = field.as_ref().clone().with_data_type(data_type);
+        if let Some(id) = field
+            .metadata_mut()
+            .remove(parquet::arrow::PARQUET_FIELD_ID_META_KEY)
+        {
+            field.metadata_mut().insert("delta.columnMapping.id", id);
+        }
+        Arc::new(field)
+    }
+
+    async fn dynamic_filter_test_exec(
+        logical: Schema,
+        physical: Schema,
+    ) -> TestResult<DeltaScanExec> {
+        let mut table = open_fs_path("../test/tests/data/table_with_column_mapping");
+        table.load().await?;
+        let provider = table.table_provider().await?;
+        let session = create_session().into_inner();
+        let scan = provider.scan(&session.state(), None, &[], None).await?;
+        let mut exec = scan.downcast_ref::<DeltaScanExec>().unwrap().clone();
+        let contract = &mut Arc::make_mut(&mut exec.scan_plan).contract;
+        contract.result_schema = Arc::new(Schema::new(
+            logical
+                .fields()
+                .iter()
+                .map(logical_mapped_field)
+                .collect::<Fields>(),
+        ));
+        contract.output_schema = Arc::clone(&contract.result_schema);
+        exec.input = Arc::new(datafusion::physical_plan::empty::EmptyExec::new(Arc::new(
+            physical,
+        )));
+        exec.properties = plan_properties(&exec.scan_plan, &exec.input);
+        Ok(exec)
+    }
+
+    fn placeholder(children: Vec<Arc<dyn PhysicalExpr>>) -> Arc<dyn PhysicalExpr> {
+        Arc::new(DynamicFilterPhysicalExpr::new(children, physical_lit(true)))
+    }
+
+    #[tokio::test]
+    async fn test_dynamic_filter_guard_maps_colliding_names_and_producer_updates() -> TestResult {
+        let exec = dynamic_filter_test_exec(
+            Schema::new(vec![
+                mapped_field("a", DataType::Int64, 1),
+                mapped_field("b", DataType::Int64, 2),
+            ]),
+            Schema::new(vec![
+                mapped_field("storage_b", DataType::Int64, 2),
+                mapped_field("b", DataType::Int64, 1),
+            ]),
+        )
+        .await?;
+        let column: Arc<dyn PhysicalExpr> = Arc::new(Column::new("a", 0));
+        let producer = Arc::new(DynamicFilterPhysicalExpr::new(
+            vec![Arc::clone(&column)],
+            physical_lit(true),
+        ));
+        let description = exec.gather_filters_for_pushdown(
+            FilterPushdownPhase::Post,
+            vec![producer.clone()],
+            &ConfigOptions::default(),
+        )?;
+        let filters = description.parent_filters();
+        assert!(matches!(filters[0][0].discriminant, PushedDown::Yes));
+        assert_eq!(
+            collect_columns(&filters[0][0].predicate),
+            datafusion::common::HashSet::from([Column::new("b", 1)])
+        );
+        let batch = RecordBatch::try_new(
+            exec.input.schema(),
+            vec![
+                Arc::new(arrow_array::Int64Array::from(vec![99, 0])),
+                Arc::new(arrow_array::Int64Array::from(vec![10, 20])),
+            ],
+        )?;
+        for (threshold, expected) in [(15_i64, vec![false, true]), (25, vec![false, false])] {
+            producer.update(Arc::new(BinaryExpr::new(
+                Arc::clone(&column),
+                Operator::Gt,
+                physical_lit(threshold),
+            )))?;
+            let actual = filters[0][0].predicate.evaluate(&batch)?.into_array(2)?;
+            assert_eq!(actual.as_boolean(), &BooleanArray::from(expected));
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_dynamic_filter_guard_rejects_bad_mappings_per_filter() -> TestResult {
+        let logical = Schema::new(vec![
+            mapped_field("a", DataType::Int64, 1),
+            mapped_field("good", DataType::Int64, 3),
+        ]);
+        let cases = [
+            vec![],
+            vec![Field::new("a", DataType::Int64, true)],
+            vec![mapped_field("a", DataType::Int64, 0)],
+            vec![mapped_field("a", DataType::Int64, -1)],
+            vec![mapped_field("a", DataType::Int64, 2)],
+            vec![
+                mapped_field("a", DataType::Int64, 1),
+                mapped_field("other", DataType::Int64, 1),
+            ],
+            vec![mapped_field("a", DataType::Utf8, 1)],
+            vec![Field::new("a", DataType::Int64, true).with_metadata(
+                std::collections::HashMap::from([
+                    (parquet::arrow::PARQUET_FIELD_ID_META_KEY.into(), "1".into()),
+                    ("delta.columnMapping.id".into(), "2".into()),
+                ]),
+            )],
+            vec![Field::new("a", DataType::Int64, true).with_metadata(
+                std::collections::HashMap::from([(
+                    parquet::arrow::PARQUET_FIELD_ID_META_KEY.into(),
+                    "not-an-id".into(),
+                )]),
+            )],
+            vec![
+                mapped_field("a", DataType::Int64, 1),
+                mapped_field("a", DataType::Int64, 2),
+            ],
+        ];
+        for mut physical in cases {
+            physical.push(mapped_field("storage_good", DataType::Int64, 3));
+            let exec = dynamic_filter_test_exec(logical.clone(), Schema::new(physical)).await?;
+            let description = exec.gather_filters_for_pushdown(
+                FilterPushdownPhase::Post,
+                vec![
+                    placeholder(vec![Arc::new(Column::new("a", 0))]),
+                    placeholder(vec![Arc::new(Column::new("good", 1))]),
+                    placeholder(vec![Arc::new(Column::new("missing", 10))]),
+                    placeholder(vec![Arc::new(Column::new("a", 1))]),
+                ],
+                &ConfigOptions::default(),
+            )?;
+            let filters = description.parent_filters();
+            assert!(
+                matches!(filters[0][0].discriminant, PushedDown::No),
+                "{:?}",
+                exec.input.schema()
+            );
+            assert!(
+                matches!(filters[0][1].discriminant, PushedDown::Yes),
+                "{:?}",
+                exec.input.schema()
+            );
+            assert!(matches!(filters[0][2].discriminant, PushedDown::No));
+            assert!(matches!(filters[0][3].discriminant, PushedDown::No));
+        }
+        let exec = dynamic_filter_test_exec(
+            Schema::new(vec![
+                mapped_field("a", DataType::Int64, 1),
+                mapped_field("b", DataType::Int64, 1),
+            ]),
+            Schema::new(vec![mapped_field("a", DataType::Int64, 1)]),
+        )
+        .await?;
+        let description = exec.gather_filters_for_pushdown(
+            FilterPushdownPhase::Post,
+            vec![placeholder(vec![
+                Arc::new(Column::new("a", 0)),
+                Arc::new(Column::new("b", 1)),
+            ])],
+            &ConfigOptions::default(),
+        )?;
+        assert!(matches!(
+            description.parent_filters()[0][0].discriminant,
+            PushedDown::No
+        ));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_dynamic_filter_guard_nested_mapping_and_retained_row_index() -> TestResult {
+        let logical_child = mapped_field("inner", DataType::Int64, 2);
+        let physical_child = mapped_field("storage_inner", DataType::Int64, 2);
+        let mut exec = dynamic_filter_test_exec(
+            Schema::new(vec![mapped_field(
+                "payload",
+                DataType::Struct(vec![logical_child].into()),
+                1,
+            )]),
+            Schema::new(vec![mapped_field(
+                "storage",
+                DataType::Struct(vec![physical_child.clone()].into()),
+                1,
+            )]),
+        )
+        .await?;
+        let session = create_session().into_inner();
+        let child = session.state().create_physical_expr(
+            datafusion::functions::core::expr_fn::get_field(col("payload"), "inner"),
+            &exec.schema().to_dfschema()?,
+        )?;
+        let producer = Arc::new(DynamicFilterPhysicalExpr::new(
+            vec![Arc::clone(&child)],
+            physical_lit(true),
+        ));
+        let description = exec.gather_filters_for_pushdown(
+            FilterPushdownPhase::Post,
+            vec![producer.clone()],
+            &ConfigOptions::default(),
+        )?;
+        let filters = description.parent_filters();
+        assert!(matches!(filters[0][0].discriminant, PushedDown::Yes));
+        producer.update(Arc::new(BinaryExpr::new(
+            child,
+            Operator::Gt,
+            physical_lit(15_i64),
+        )))?;
+        let batch = RecordBatch::try_new(
+            exec.input.schema(),
+            vec![Arc::new(arrow_array::StructArray::from(vec![(
+                Arc::new(physical_child),
+                Arc::new(arrow_array::Int64Array::from(vec![10, 20])) as ArrayRef,
+            )]))],
+        )?;
+        assert_eq!(
+            filters[0][0]
+                .predicate
+                .evaluate(&batch)?
+                .into_array(2)?
+                .as_boolean(),
+            &BooleanArray::from(vec![false, true])
+        );
+        for nested in [
+            Field::new("storage_inner", DataType::Int64, true),
+            mapped_field("storage_inner", DataType::Int64, 9),
+        ] {
+            let mut invalid = exec.clone();
+            invalid.input = Arc::new(datafusion::physical_plan::empty::EmptyExec::new(Arc::new(
+                Schema::new(vec![mapped_field(
+                    "storage",
+                    DataType::Struct(vec![nested].into()),
+                    1,
+                )]),
+            )));
+            let rejected = invalid.gather_filters_for_pushdown(
+                FilterPushdownPhase::Post,
+                vec![placeholder(vec![Arc::new(Column::new("payload", 0))])],
+                &ConfigOptions::default(),
+            )?;
+            assert!(matches!(
+                rejected.parent_filters()[0][0].discriminant,
+                PushedDown::No
+            ));
+        }
+        let contract = &mut Arc::make_mut(&mut exec.scan_plan).contract;
+        contract.row_index_field =
+            Some(Arc::clone(contract.result_schema.fields().first().unwrap()));
+        contract.retain_row_index = true;
+        let description = exec.gather_filters_for_pushdown(
+            FilterPushdownPhase::Post,
+            vec![placeholder(vec![Arc::new(Column::new("payload", 0))])],
+            &ConfigOptions::default(),
+        )?;
+        assert!(matches!(
+            description.parent_filters()[0][0].discriminant,
+            PushedDown::No
+        ));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_dynamic_filter_guard_retains_renamed_legacy_date_parent() -> TestResult {
+        use datafusion::physical_plan::filter_pushdown::ChildFilterPushdownResult;
+
+        let mut exec = dynamic_filter_test_exec(
+            Schema::new(vec![mapped_field("logical_date", DataType::Date32, 1)]),
+            Schema::new(vec![mapped_field("storage_date", DataType::Date32, 1)]),
+        )
+        .await?;
+        exec.rebases_datetimes = true;
+        let filter = placeholder(vec![Arc::new(Column::new("logical_date", 0))]);
+        let description = exec.gather_filters_for_pushdown(
+            FilterPushdownPhase::Post,
+            vec![Arc::clone(&filter)],
+            &ConfigOptions::default(),
+        )?;
+        assert!(matches!(
+            description.parent_filters()[0][0].discriminant,
+            PushedDown::Yes
+        ));
+        let result = exec.handle_child_pushdown_result(
+            FilterPushdownPhase::Post,
+            ChildPushdownResult {
+                parent_filters: vec![ChildFilterPushdownResult {
+                    filter,
+                    child_results: vec![PushedDown::Yes],
+                }],
+                self_filters: vec![vec![]],
+            },
+            &ConfigOptions::default(),
+        )?;
+        assert!(matches!(result.filters[0], PushedDown::No));
         Ok(())
     }
 
