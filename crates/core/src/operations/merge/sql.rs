@@ -30,13 +30,13 @@ use futures::stream;
 use super::{MergeBuilder, MergeOperationConfig, OperationType};
 use crate::DeltaTableError;
 use crate::delta_datafusion::{DeltaColumn, Expression, SessionFallbackPolicy};
-use crate::kernel::EagerSnapshot;
 use crate::kernel::transaction::TransactionError;
+use crate::kernel::{EagerSnapshot, Snapshot};
 use crate::logstore::LogStoreRef;
 
 pub(crate) fn plan_sql_merge(
     log_store: LogStoreRef,
-    snapshot: EagerSnapshot,
+    snapshot: Snapshot,
     state: &SessionState,
     source: Arc<dyn ExecutionPlan>,
     merge_schema: &DFSchema,
@@ -97,19 +97,24 @@ pub(crate) fn plan_sql_merge(
         return plan_err!("Delta MERGE INTO requires at least one WHEN clause");
     }
 
-    let target_alias = merge_schema
+    let target_qualifier = merge_schema
         .iter()
         .take(target_len)
         .find_map(|(q, _)| q)
         .ok_or_else(|| {
             DataFusionError::Plan("Delta MERGE INTO requires a target qualifier".into())
-        })?
-        .to_string();
+        })?;
     let source_alias = merge_schema
         .iter()
         .skip(target_len)
         .find_map(|(q, _)| q)
         .map_or_else(|| "__delta_merge_source".into(), TableReference::to_string);
+    // Use the short target name in merge predicates when it still distinguishes the two sides.
+    let target_alias = if target_qualifier.table() == source_alias {
+        target_qualifier.to_string()
+    } else {
+        target_qualifier.table().to_owned()
+    };
     if source_alias == target_alias {
         return plan_err!(
             "Delta MERGE INTO target and source resolve to the same alias '{target_alias}'"
@@ -282,7 +287,7 @@ impl PartitionStream for MergeSourcePartition {
 #[derive(Clone, Debug)]
 struct DeltaMergeExec {
     log_store: LogStoreRef,
-    snapshot: EagerSnapshot,
+    snapshot: Snapshot,
     state: SessionState,
     source: Arc<dyn ExecutionPlan>,
     on: Expr,
@@ -315,7 +320,10 @@ impl DeltaMergeExec {
         let source = DataFrame::new(self.state.clone(), source_plan);
 
         let read_version = self.snapshot.version();
-        let mut merge = MergeBuilder::new(self.log_store, Some(self.snapshot), self.on, source)
+        let snapshot =
+            EagerSnapshot::try_new_with_snapshot(self.log_store.as_ref(), Arc::new(self.snapshot))
+                .await?;
+        let mut merge = MergeBuilder::new(self.log_store, Some(snapshot), self.on, source)
             .with_session_state(Arc::new(self.state))
             .with_session_fallback_policy(SessionFallbackPolicy::RequireSessionState)
             .with_target_alias(&self.target_alias)
@@ -422,6 +430,19 @@ impl ExecutionPlan for DeltaMergeExec {
 
 impl DisplayAs for DeltaMergeExec {
     fn fmt_as(&self, _t: DisplayFormatType, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(self.name())
+        write!(
+            f,
+            "{} target={} on=({}) clauses=[",
+            self.name(),
+            self.target_alias,
+            self.on
+        )?;
+        for (index, (kind, _)) in self.operations.iter().enumerate() {
+            if index > 0 {
+                f.write_str(", ")?;
+            }
+            write!(f, "{kind}")?;
+        }
+        f.write_str("]")
     }
 }

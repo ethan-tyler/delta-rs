@@ -849,16 +849,9 @@ impl TableProvider for DeltaScan {
             .ok_or_else(|| {
                 DataFusionError::Plan("Delta MERGE INTO requires a DataFusion SessionState".into())
             })?;
-        let snapshot = match &self.snapshot {
-            SnapshotWrapper::EagerSnapshot(snapshot) => snapshot.as_ref().clone(),
-            SnapshotWrapper::Snapshot(snapshot) => {
-                EagerSnapshot::try_new_with_snapshot(log_store.as_ref(), snapshot.clone()).await?
-            }
-        };
-
         crate::operations::merge::plan_sql_merge(
             log_store,
-            snapshot,
+            self.snapshot.snapshot().clone(),
             state,
             source,
             &merge_schema,
@@ -1597,7 +1590,7 @@ mod tests {
         let explain = arrow::util::pretty::pretty_format_batches(&batches)?.to_string();
         datafusion::common::assert_contains!(
             explain,
-            "DeltaMergeExec target=t on=(t.id = s.id) clauses=[MATCHED]"
+            "DeltaMergeExec target=t on=(t.id = CAST(s.id AS Int64)) clauses=[MATCHED]"
         );
         Ok(())
     }
