@@ -481,6 +481,10 @@ impl DeltaTable {
     /// Get a table provider for the table referenced by this DeltaTable.
     ///
     /// See [`TableProviderBuilder`] for options when building the provider.
+    ///
+    /// A registered provider reads a fixed snapshot. After executing SQL `MERGE INTO`,
+    /// reopen the table and re-register the provider to query or merge against the new version.
+    /// SQL MERGE assignments address top-level target columns.
     pub fn table_provider(&self) -> TableProviderBuilder {
         let mut builder = TableProviderBuilder::new().with_log_store(self.log_store());
         if let Ok(state) = self.snapshot() {

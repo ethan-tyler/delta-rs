@@ -28,8 +28,10 @@ use delta_kernel::engine::arrow_conversion::TryIntoArrow as _;
 use futures::stream;
 
 use super::{MergeBuilder, MergeOperationConfig, OperationType};
+use crate::DeltaTableError;
 use crate::delta_datafusion::{DeltaColumn, Expression, SessionFallbackPolicy};
 use crate::kernel::EagerSnapshot;
+use crate::kernel::transaction::TransactionError;
 use crate::logstore::LogStoreRef;
 
 pub(crate) fn plan_sql_merge(
@@ -312,10 +314,11 @@ impl DeltaMergeExec {
         .build()?;
         let source = DataFrame::new(self.state.clone(), source_plan);
 
+        let read_version = self.snapshot.version();
         let mut merge = MergeBuilder::new(self.log_store, Some(self.snapshot), self.on, source)
             .with_session_state(Arc::new(self.state))
             .with_session_fallback_policy(SessionFallbackPolicy::RequireSessionState)
-            .with_target_alias(self.target_alias)
+            .with_target_alias(&self.target_alias)
             .with_source_alias(self.source_alias)
             // A SQL source query can be volatile. Read it only once.
             .with_streaming(true);
@@ -330,7 +333,19 @@ impl DeltaMergeExec {
                 }
             }
         }
-        let (_, metrics) = merge.await?;
+        let (_, metrics) = merge.await.map_err(|error| {
+            if matches!(
+                &error,
+                DeltaTableError::Transaction { source: TransactionError::CommitConflict(_) }
+            ) {
+                return DataFusionError::from(error).context(format!(
+                    "Delta MERGE INTO '{}' conflicted while using registered version {read_version}. \
+                     Reopen and re-register the target before retrying",
+                    self.target_alias
+                ));
+            }
+            error.into()
+        })?;
         let count = metrics.num_target_rows_inserted as u64
             + metrics.num_target_rows_updated as u64
             + metrics.num_target_rows_deleted as u64;

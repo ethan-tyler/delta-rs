@@ -607,6 +607,39 @@ mod local {
     }
 
     #[tokio::test]
+    async fn sql_merge_reusing_registration_reports_pinned_version() -> TestResult {
+        let original = merge_batch(vec![1], vec![10]);
+        let (_dir, table) = prepare_table(vec![original.clone()], SaveMode::Append, vec![]).await;
+        let version = table.version().unwrap();
+        let ctx = SessionContext::new();
+        ctx.register_table("target", table.table_provider().await?)?;
+        ctx.register_batch("source", merge_batch(vec![1], vec![100]))?;
+        let sql = "MERGE INTO target USING source ON target.id = source.id
+                   WHEN MATCHED THEN UPDATE SET value = source.value";
+        ctx.sql(sql).await?.collect().await?;
+
+        let rows = ctx.table("target").await?.collect().await?;
+        assert_eq!(
+            arrow::compute::concat_batches(&original.schema(), &rows)?,
+            original
+        );
+        let error = ctx
+            .sql(sql)
+            .await?
+            .collect()
+            .await
+            .expect_err("registered version is stale");
+        assert_contains!(error.to_string(), format!("registered version {version}"));
+        assert_contains!(error.to_string(), "Reopen and re-register the target");
+        assert_merge_state(
+            table.log_store().root_url().clone(),
+            version + 1,
+            merge_batch(vec![1], vec![100]),
+        )
+        .await
+    }
+
+    #[tokio::test]
     async fn sql_merge_rejects_unavailable_references_and_actions_during_planning() -> TestResult {
         let original = merge_batch(vec![1], vec![10]);
         let (_dir, table) = prepare_table(vec![original.clone()], SaveMode::Append, vec![]).await;
