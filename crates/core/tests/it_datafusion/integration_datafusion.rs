@@ -289,6 +289,77 @@ mod local {
         .await
     }
 
+    #[rstest::rstest]
+    #[case::column_mapping("column_mapping", "new_int", 3, &[25, 25, 95, 95, 604, 604, 692, 692, 900, 900, 1000])]
+    #[case::deletion_vectors("deletion_vectors", "int", 2, &[900, 1000])]
+    #[tokio::test]
+    async fn sql_merge_on_existing_table_features(
+        #[case] fixture: &str,
+        #[case] column: &str,
+        #[case] affected: u64,
+        #[case] expected: &[i64],
+    ) -> TestResult {
+        let dir = tempfile::tempdir()?;
+        let source_path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../test/tests/data")
+            .join(fixture);
+        fs_extra::dir::copy(source_path, dir.path(), &Default::default())?;
+        let uri = Url::from_directory_path(dir.path().join(fixture).canonicalize()?).unwrap();
+        let table = open_table(uri.clone()).await?;
+        let ctx = SessionContext::new();
+        ctx.register_table("target", table.table_provider().await?)?;
+        ctx.register_batch("source", merge_batch(vec![228, 1000], vec![900, 1000]))?;
+
+        let result = ctx
+            .sql(&format!(
+                "MERGE INTO datafusion.public.target USING source AS s
+                   ON datafusion.public.target.{column} = s.id
+                 WHEN MATCHED THEN UPDATE SET {column} = s.value
+                 WHEN NOT MATCHED THEN INSERT ({column}, letter) VALUES (s.id, 'new')"
+            ))
+            .await?
+            .collect()
+            .await?;
+        assert_eq!(
+            result[0]
+                .column(0)
+                .as_any()
+                .downcast_ref::<UInt64Array>()
+                .unwrap(),
+            &UInt64Array::from(vec![affected]),
+        );
+        let refreshed = open_table(uri).await?;
+        assert_eq!(
+            refreshed.version(),
+            table.version().map(|version| version + 1)
+        );
+        let commit = refreshed.history(Some(1)).try_next().await?.unwrap();
+        let parameters = commit.operation_parameters.unwrap();
+        let predicate = parameters["mergePredicate"].as_str().unwrap();
+        assert!(predicate.starts_with("target."), "{predicate}");
+        ctx.register_table("refreshed", refreshed.table_provider().await?)?;
+        let rows = ctx
+            .sql(&format!("SELECT {column} FROM refreshed ORDER BY {column}"))
+            .await?
+            .collect()
+            .await?;
+        let values = rows
+            .iter()
+            .flat_map(|batch| {
+                batch
+                    .column(0)
+                    .as_any()
+                    .downcast_ref::<Int64Array>()
+                    .unwrap()
+                    .values()
+                    .iter()
+                    .copied()
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(values, expected);
+        Ok(())
+    }
+
     #[derive(Debug)]
     enum MergeSourceEnd {
         Done,
