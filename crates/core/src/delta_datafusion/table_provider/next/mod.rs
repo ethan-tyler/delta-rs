@@ -1566,6 +1566,43 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn test_sql_merge_explain_avoids_target_log_replay() -> TestResult {
+        let base = TestTables::Simple.table_builder()?.build_storage()?;
+        let (log_store, mut operations) = recording_log_store(base);
+        let provider = DeltaScan::builder().with_log_store(log_store).await?;
+        let session = create_session().into_inner();
+        session.register_table("target", provider)?;
+        session.register_batch(
+            "source",
+            RecordBatch::try_from_iter([(
+                "id",
+                Arc::new(Int32Array::from(vec![5])) as arrow_array::ArrayRef,
+            )])?,
+        )?;
+        drain_recorded_ops(&mut operations).await;
+
+        let batches = session
+            .sql(
+                "EXPLAIN MERGE INTO target AS t USING source AS s ON t.id = s.id
+                  WHEN MATCHED THEN DELETE",
+            )
+            .await?
+            .collect()
+            .await?;
+        let replay = drain_recorded_ops(&mut operations).await;
+        assert!(
+            replay.iter().all(|op| !op.is_log_replay_read()),
+            "EXPLAIN MERGE replayed the target log: {replay:?}",
+        );
+        let explain = arrow::util::pretty::pretty_format_batches(&batches)?.to_string();
+        datafusion::common::assert_contains!(
+            explain,
+            "DeltaMergeExec target=t on=(t.id = s.id) clauses=[MATCHED]"
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn test_query_materialized_snapshot_avoids_log_replay() -> TestResult {
         let base = TestTables::Simple.table_builder()?.build_storage()?;
         let (log_store, mut operations) = recording_log_store(base);
