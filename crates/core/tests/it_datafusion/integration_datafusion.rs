@@ -360,6 +360,63 @@ mod local {
         Ok(())
     }
 
+    #[tokio::test]
+    async fn sql_merge_prunes_target_files_without_changing_caller_join_settings() -> TestResult {
+        let (_dir, table) = prepare_table(
+            vec![merge_batch((1..=16).collect(), (1..=16).collect())],
+            SaveMode::Append,
+            vec!["id".into()],
+        )
+        .await;
+        let ctx = SessionContext::new();
+        let optimizer = ctx.state().config().options().optimizer.clone();
+        ctx.register_table("target", table.table_provider().await?)?;
+        ctx.register_batch(
+            "source",
+            merge_batch((16..=1040).collect(), vec![900; 1025]),
+        )?;
+
+        let result = ctx
+            .sql(
+                "MERGE INTO target AS t USING source AS s ON t.id = s.id
+                 WHEN MATCHED THEN UPDATE SET value = s.value",
+            )
+            .await?
+            .collect()
+            .await?;
+        assert_eq!(
+            result[0]
+                .column(0)
+                .as_any()
+                .downcast_ref::<UInt64Array>()
+                .unwrap(),
+            &UInt64Array::from(vec![1]),
+        );
+        let state = ctx.state();
+        let after = &state.config().options().optimizer;
+        assert_eq!(
+            after.hash_join_single_partition_threshold,
+            optimizer.hash_join_single_partition_threshold
+        );
+        assert_eq!(
+            after.hash_join_single_partition_threshold_rows,
+            optimizer.hash_join_single_partition_threshold_rows
+        );
+
+        let uri = table.log_store().root_url().clone();
+        let refreshed = open_table(uri.clone()).await?;
+        let commit = refreshed.history(Some(1)).try_next().await?.unwrap();
+        let metrics = &commit.info["operationMetrics"];
+        assert_eq!(metrics["num_target_files_scanned"], 1);
+        assert_eq!(metrics["num_target_files_skipped_during_scan"], 15);
+        assert_merge_state(
+            uri,
+            table.version().unwrap() + 1,
+            merge_batch((1..=16).collect(), (1..=15).chain([900]).collect()),
+        )
+        .await
+    }
+
     #[derive(Debug)]
     enum MergeSourceEnd {
         Done,
