@@ -178,6 +178,75 @@ mod local {
         (table_dir, table)
     }
 
+    fn merge_batch(ids: Vec<i64>, values: Vec<i64>) -> RecordBatch {
+        RecordBatch::try_from_iter([
+            ("id", Arc::new(Int64Array::from(ids)) as ArrayRef),
+            ("value", Arc::new(Int64Array::from(values)) as ArrayRef),
+        ])
+        .unwrap()
+    }
+
+    #[tokio::test]
+    async fn sql_merge_updates_inserts_and_returns_affected_row_count() -> TestResult {
+        let (_dir, table) = prepare_table(
+            vec![merge_batch(vec![1, 2], vec![10, 20])],
+            SaveMode::Append,
+            vec![],
+        )
+        .await;
+        let uri = table.log_store().root_url().clone();
+        let version = table.version().unwrap();
+        let ctx = SessionContext::new();
+        ctx.register_table("target", table.table_provider().await?)?;
+        ctx.register_batch("source", merge_batch(vec![2, 3], vec![200, 300]))?;
+
+        let merge = ctx
+            .sql(
+                "MERGE INTO target USING source AS s ON target.id = s.id
+                  WHEN MATCHED THEN UPDATE SET value = s.value
+                  WHEN NOT MATCHED THEN INSERT (id, value) VALUES (s.id, s.value)",
+            )
+            .await?;
+        assert_eq!(open_table(uri.clone()).await?.version(), Some(version));
+        let plan = merge.clone().create_physical_plan().await;
+        assert_eq!(open_table(uri.clone()).await?.version(), Some(version));
+        plan?;
+
+        let result = merge.collect().await?;
+        assert_eq!(result.len(), 1);
+        assert_eq!(result[0].schema().field(0).name(), "count");
+        assert_eq!(
+            result[0]
+                .column(0)
+                .as_any()
+                .downcast_ref::<UInt64Array>()
+                .unwrap(),
+            &UInt64Array::from(vec![2])
+        );
+
+        let refreshed = open_table(uri).await?;
+        assert_eq!(refreshed.version(), Some(version + 1));
+        ctx.register_table("refreshed", refreshed.table_provider().await?)?;
+        let rows = ctx
+            .sql("SELECT id, value FROM refreshed ORDER BY id")
+            .await?
+            .collect()
+            .await?;
+        datafusion::assert_batches_eq!(
+            [
+                "+----+-------+",
+                "| id | value |",
+                "+----+-------+",
+                "| 1  | 10    |",
+                "| 2  | 200   |",
+                "| 3  | 300   |",
+                "+----+-------+"
+            ],
+            &rows
+        );
+        Ok(())
+    }
+
     #[tokio::test]
     async fn test_datafusion_sql_registration() -> Result<()> {
         let ctx = context_with_delta_table_factory();
