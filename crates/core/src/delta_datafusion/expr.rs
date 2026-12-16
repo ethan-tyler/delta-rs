@@ -1569,6 +1569,17 @@ mod test {
         }
     }
 
+    #[test]
+    fn sql_format_rejects_unsupported_nested_expressions() {
+        let millis = lit(ScalarValue::TimestampMillisecond(Some(100), None));
+        let call = Expr::ScalarFunction(ScalarFunction {
+            func: arrow_cast(),
+            args: vec![millis.clone(), lit("Int64")],
+        });
+        assert!(fmt_expr_to_sql(&call).is_err());
+        assert!(fmt_expr_to_sql(&col("ts").in_list(vec![millis], false)).is_err());
+    }
+
     mod sql_predicate_to_kernel {
         use delta_kernel::expressions::{Expression as KernelExpression, Scalar};
 
