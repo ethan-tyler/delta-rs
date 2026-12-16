@@ -24,10 +24,11 @@ use datafusion::physical_plan::{
     Partitioning, PhysicalExpr, PlanProperties, ReplaceChildrenOptions, SendableRecordBatchStream,
 };
 use datafusion::prelude::DataFrame;
+use delta_kernel::engine::arrow_conversion::TryIntoArrow as _;
 use futures::stream;
 
 use super::{MergeBuilder, MergeOperationConfig, OperationType};
-use crate::delta_datafusion::{DataFusionMixins, DeltaColumn, Expression, SessionFallbackPolicy};
+use crate::delta_datafusion::{DeltaColumn, Expression, SessionFallbackPolicy};
 use crate::kernel::EagerSnapshot;
 use crate::logstore::LogStoreRef;
 
@@ -40,23 +41,42 @@ pub(crate) fn plan_sql_merge(
     on: Expr,
     clauses: Vec<MergeIntoClause>,
 ) -> Result<Arc<dyn ExecutionPlan>> {
-    let target_schema = snapshot.input_schema();
+    let target_schema: Schema = snapshot
+        .table_configuration()
+        .logical_schema()
+        .as_ref()
+        .try_into_arrow()?;
     let target_len = target_schema.fields().len();
     let source_schema = source.schema();
-    if merge_schema.fields().len() != target_len + source_schema.fields().len()
-        || !merge_schema
-            .fields()
-            .iter()
-            .zip(target_schema.fields().iter().chain(source_schema.fields()))
-            .all(|(logical, physical)| {
-                logical.name() == physical.name()
-                    && DFSchema::datatype_is_logically_equal(
-                        logical.data_type(),
-                        physical.data_type(),
-                    )
-            })
+    let expected_len = target_len + source_schema.fields().len();
+    if merge_schema.fields().len() != expected_len {
+        return plan_err!(
+            "Delta MERGE INTO schema has {} fields, expected {expected_len} across target and source",
+            merge_schema.fields().len()
+        );
+    }
+    for (index, (logical, physical)) in merge_schema
+        .fields()
+        .iter()
+        .zip(target_schema.fields().iter().chain(source_schema.fields()))
+        .enumerate()
     {
-        return plan_err!("Delta MERGE INTO schema does not match the target and source");
+        if logical.name() != physical.name()
+            || !DFSchema::datatype_is_logically_equal(logical.data_type(), physical.data_type())
+        {
+            let side = if index < target_len {
+                "target"
+            } else {
+                "source"
+            };
+            return plan_err!(
+                "Delta MERGE INTO {side} field '{}' ({}) differs from planned field '{}' ({})",
+                physical.name(),
+                physical.data_type(),
+                logical.name(),
+                logical.data_type()
+            );
+        }
     }
     if let Some(field) = merge_schema
         .fields()
@@ -93,6 +113,7 @@ pub(crate) fn plan_sql_merge(
             "Delta MERGE INTO target and source resolve to the same alias '{target_alias}'"
         );
     }
+    // Binding the source under one alias requires unique output column names.
     DFSchema::try_from_qualified_schema(
         TableReference::bare(source_alias.as_str()),
         &source_schema,
@@ -164,7 +185,14 @@ pub(crate) fn plan_sql_merge(
                 },
             ) => {
                 if columns.is_empty() {
-                    columns.extend(target_schema.fields().iter().map(|f| f.name().clone()));
+                    // Positional SQL values follow the provider's order, including partition columns.
+                    columns.extend(
+                        merge_schema
+                            .fields()
+                            .iter()
+                            .take(target_len)
+                            .map(|f| f.name().clone()),
+                    );
                 }
                 if columns.len() != values.len() {
                     return plan_err!(
