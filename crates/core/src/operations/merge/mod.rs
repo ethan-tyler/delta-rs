@@ -109,7 +109,10 @@ use delta_kernel::table_features::ColumnMappingMode;
 mod barrier;
 mod filter;
 mod source_stats;
+mod sql;
 mod validation;
+
+pub(crate) use sql::plan_sql_merge;
 
 const SOURCE_COLUMN: &str = "__delta_rs_source";
 const TARGET_COLUMN: &str = "__delta_rs_target";
@@ -583,6 +586,7 @@ enum MatchParticipationClass {
 }
 
 //Encapsute the User's Merge configuration for later processing
+#[derive(Clone, Debug)]
 struct MergeOperationConfig {
     /// Which records to update
     predicate: Option<Expression>,

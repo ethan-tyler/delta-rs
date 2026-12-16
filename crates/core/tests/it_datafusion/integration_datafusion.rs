@@ -247,6 +247,379 @@ mod local {
         Ok(())
     }
 
+    #[derive(Debug)]
+    enum MergeSourceEnd {
+        Done,
+        Fail,
+        Pending {
+            started: Arc<tokio::sync::Notify>,
+            dropped: Arc<tokio::sync::Notify>,
+        },
+    }
+
+    #[derive(Debug)]
+    struct MergeTestPartition {
+        batch: RecordBatch,
+        schema: Arc<ArrowSchema>,
+        expected_context: Option<Arc<datafusion::execution::TaskContext>>,
+        executions: std::sync::atomic::AtomicUsize,
+        end: MergeSourceEnd,
+    }
+
+    impl MergeTestPartition {
+        fn new(batch: RecordBatch, end: MergeSourceEnd) -> Self {
+            Self {
+                schema: batch.schema(),
+                batch,
+                expected_context: None,
+                executions: Default::default(),
+                end,
+            }
+        }
+    }
+
+    impl datafusion::physical_plan::streaming::PartitionStream for MergeTestPartition {
+        fn schema(&self) -> &Arc<ArrowSchema> {
+            &self.schema
+        }
+
+        fn execute(
+            &self,
+            context: Arc<datafusion::execution::TaskContext>,
+        ) -> datafusion::physical_plan::SendableRecordBatchStream {
+            use datafusion::physical_plan::stream::RecordBatchStreamAdapter;
+            use futures::{StreamExt, stream};
+            use std::sync::atomic::Ordering;
+
+            self.executions.fetch_add(1, Ordering::Relaxed);
+            let result = match &self.expected_context {
+                Some(expected) if !Arc::ptr_eq(expected, &context) => Err(
+                    DataFusionError::Execution("MERGE replaced its TaskContext".into()),
+                ),
+                _ => Ok(self.batch.clone()),
+            };
+            let rows = stream::iter([result]);
+            match &self.end {
+                MergeSourceEnd::Done => {
+                    Box::pin(RecordBatchStreamAdapter::new(self.schema.clone(), rows))
+                }
+                MergeSourceEnd::Fail => Box::pin(RecordBatchStreamAdapter::new(
+                    self.schema.clone(),
+                    rows.chain(stream::iter([Err(DataFusionError::Execution(
+                        "injected MERGE source error".into(),
+                    ))])),
+                )),
+                MergeSourceEnd::Pending { started, dropped } => {
+                    struct NotifyOnDrop(Arc<tokio::sync::Notify>);
+
+                    impl Drop for NotifyOnDrop {
+                        fn drop(&mut self) {
+                            self.0.notify_one();
+                        }
+                    }
+
+                    let started = started.clone();
+                    let guard = NotifyOnDrop(dropped.clone());
+                    let pending = stream::once(async move {
+                        let _guard = guard;
+                        started.notify_one();
+                        std::future::pending().await
+                    });
+                    Box::pin(RecordBatchStreamAdapter::new(
+                        self.schema.clone(),
+                        rows.chain(pending),
+                    ))
+                }
+            }
+        }
+    }
+
+    fn register_merge_source(
+        ctx: &SessionContext,
+        partitions: &[Arc<MergeTestPartition>],
+    ) -> Result<()> {
+        use datafusion::catalog::streaming::StreamingTable;
+        use datafusion::physical_plan::streaming::PartitionStream;
+        let provider = StreamingTable::try_new(
+            partitions[0].schema.clone(),
+            partitions
+                .iter()
+                .map(|partition| partition.clone() as Arc<dyn PartitionStream>)
+                .collect(),
+        )?;
+        ctx.register_table("source", Arc::new(provider))?;
+        Ok(())
+    }
+
+    async fn assert_merge_state(uri: Url, version: u64, expected: RecordBatch) -> TestResult {
+        let table = open_table(uri).await?;
+        assert_eq!(table.version(), Some(version));
+        let ctx = SessionContext::new();
+        ctx.register_table("target", table.table_provider().await?)?;
+        let rows = ctx
+            .sql("SELECT id, value FROM target ORDER BY id")
+            .await?
+            .collect()
+            .await?;
+        let actual = arrow::compute::concat_batches(&expected.schema(), &rows)?;
+        assert_eq!(actual, expected);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn sql_merge_orders_clauses_and_executes_all_partitions_with_caller_context() -> TestResult
+    {
+        use datafusion::physical_plan::{ExecutionPlanProperties, collect};
+        use std::sync::atomic::Ordering;
+
+        let (_dir, table) = prepare_table(
+            vec![merge_batch(vec![1, 2, 4, 5], vec![10, 20, 40, 50])],
+            SaveMode::Append,
+            vec![],
+        )
+        .await;
+        let ctx = SessionContext::new_with_config(SessionConfig::new().with_target_partitions(2));
+        ctx.register_table("target", table.table_provider().await?)?;
+        let task_context = ctx.task_ctx();
+        let partitions = [
+            merge_batch(vec![1, 2], vec![100, 200]),
+            merge_batch(vec![3], vec![300]),
+        ]
+        .map(|batch| {
+            let mut partition = MergeTestPartition::new(batch, MergeSourceEnd::Done);
+            partition.expected_context = Some(task_context.clone());
+            Arc::new(partition)
+        });
+        register_merge_source(&ctx, &partitions)?;
+
+        let plan = ctx
+            .sql(
+                r#"
+            MERGE INTO target AS "Target.Alias" USING source AS "Source.Alias"
+              ON "Target.Alias".id = "Source.Alias".id
+            WHEN MATCHED AND "Source.Alias".value = 100 THEN DELETE
+            WHEN MATCHED THEN UPDATE SET "Target.Alias".value = "Source.Alias".value
+            WHEN NOT MATCHED BY TARGET THEN INSERT VALUES ("Source.Alias".id, "Source.Alias".value)
+            WHEN NOT MATCHED BY SOURCE AND "Target.Alias".id = 4
+              THEN UPDATE SET value = "Target.Alias".value * 10
+            WHEN NOT MATCHED BY SOURCE THEN DELETE
+        "#,
+            )
+            .await?
+            .create_physical_plan()
+            .await?;
+        assert_eq!(
+            plan.children()[0].output_partitioning().partition_count(),
+            2
+        );
+        for partition in &partitions {
+            assert_eq!(partition.executions.load(Ordering::Relaxed), 0);
+        }
+        let result = collect(plan, task_context).await?;
+        assert_eq!(result.len(), 1);
+        assert_eq!(
+            result[0]
+                .column(0)
+                .as_any()
+                .downcast_ref::<UInt64Array>()
+                .unwrap(),
+            &UInt64Array::from(vec![5])
+        );
+        for partition in partitions {
+            assert_eq!(partition.executions.load(Ordering::Relaxed), 1);
+        }
+        assert_merge_state(
+            table.log_store().root_url().clone(),
+            table.version().unwrap() + 1,
+            merge_batch(vec![2, 3, 4], vec![200, 300, 400]),
+        )
+        .await
+    }
+
+    #[tokio::test]
+    async fn sql_merge_source_error_leaves_table_unchanged() -> TestResult {
+        let original = merge_batch(vec![1, 2], vec![10, 20]);
+        let (_dir, table) = prepare_table(vec![original.clone()], SaveMode::Append, vec![]).await;
+        let ctx = SessionContext::new();
+        ctx.register_table("target", table.table_provider().await?)?;
+        register_merge_source(
+            &ctx,
+            &[
+                Arc::new(MergeTestPartition::new(
+                    merge_batch(vec![2], vec![200]),
+                    MergeSourceEnd::Done,
+                )),
+                Arc::new(MergeTestPartition::new(
+                    merge_batch(vec![3], vec![300]),
+                    MergeSourceEnd::Fail,
+                )),
+            ],
+        )?;
+
+        let error = ctx.sql("
+            MERGE INTO datafusion.public.target USING datafusion.public.source
+              ON datafusion.public.target.id = datafusion.public.source.id
+            WHEN MATCHED THEN UPDATE SET value = datafusion.public.source.value
+            WHEN NOT MATCHED THEN INSERT VALUES (datafusion.public.source.id, datafusion.public.source.value)
+        ").await?.collect().await.expect_err("source error must fail SQL MERGE");
+        assert_contains!(error.to_string(), "injected MERGE source error");
+        assert_merge_state(
+            table.log_store().root_url().clone(),
+            table.version().unwrap(),
+            original,
+        )
+        .await
+    }
+
+    #[tokio::test]
+    async fn sql_merge_drop_cancels_source_without_commit() -> TestResult {
+        use futures::StreamExt;
+        use std::time::Duration;
+        use tokio::{sync::Notify, time::timeout};
+
+        let original = merge_batch(vec![1], vec![10]);
+        let (_dir, table) = prepare_table(vec![original.clone()], SaveMode::Append, vec![]).await;
+        let ctx = SessionContext::new();
+        ctx.register_table("target", table.table_provider().await?)?;
+        let started = Arc::new(Notify::new());
+        let dropped = Arc::new(Notify::new());
+        register_merge_source(
+            &ctx,
+            &[Arc::new(MergeTestPartition::new(
+                merge_batch(vec![1], vec![100]),
+                MergeSourceEnd::Pending {
+                    started: started.clone(),
+                    dropped: dropped.clone(),
+                },
+            ))],
+        )?;
+        let mut results = ctx
+            .sql(
+                "
+            MERGE INTO target USING source ON target.id = source.id
+            WHEN MATCHED THEN UPDATE SET value = source.value
+        ",
+            )
+            .await?
+            .execute_stream()
+            .await?;
+        tokio::select! {
+            start = timeout(Duration::from_secs(10), started.notified()) => start?,
+            result = results.next() => panic!("MERGE completed with a pending source: {result:?}"),
+        }
+        drop(results);
+        timeout(Duration::from_secs(10), dropped.notified()).await?;
+        assert_merge_state(
+            table.log_store().root_url().clone(),
+            table.version().unwrap(),
+            original,
+        )
+        .await
+    }
+
+    #[tokio::test]
+    async fn sql_merge_conflict_preserves_concurrent_commit() -> TestResult {
+        use deltalake_core::kernel::transaction::TransactionError;
+
+        let (_dir, table) = prepare_table(
+            vec![merge_batch(vec![1], vec![10])],
+            SaveMode::Append,
+            vec![],
+        )
+        .await;
+        let ctx = SessionContext::new();
+        ctx.register_table("target", table.table_provider().await?)?;
+        ctx.register_batch("source", merge_batch(vec![1], vec![100]))?;
+        let merge = ctx
+            .sql(
+                "
+            MERGE INTO target USING source ON target.id = source.id
+            WHEN MATCHED THEN UPDATE SET value = source.value
+        ",
+            )
+            .await?;
+        let version = table.version().unwrap();
+        let winner = merge_batch(vec![1], vec![50]);
+        let table = table
+            .write(vec![winner.clone()])
+            .with_save_mode(SaveMode::Overwrite)
+            .await?;
+
+        let error = merge
+            .collect()
+            .await
+            .expect_err("stale SQL MERGE must conflict");
+        let DataFusionError::External(error) = error.find_root() else {
+            panic!("expected Delta commit conflict, got {error}");
+        };
+        assert!(
+            matches!(
+                error.downcast_ref::<DeltaTableError>(),
+                Some(DeltaTableError::Transaction {
+                    source: TransactionError::CommitConflict(_)
+                })
+            ),
+            "{error}"
+        );
+        assert_merge_state(table.log_store().root_url().clone(), version + 1, winner).await
+    }
+
+    #[tokio::test]
+    async fn sql_merge_rejects_unavailable_references_and_actions_during_planning() -> TestResult {
+        let original = merge_batch(vec![1], vec![10]);
+        let (_dir, table) = prepare_table(vec![original.clone()], SaveMode::Append, vec![]).await;
+        let ctx = SessionContext::new();
+        ctx.register_table("target", table.table_provider().await?)?;
+        ctx.register_batch("source", merge_batch(vec![2], vec![20]))?;
+
+        for (clause, expected) in [
+            (
+                "WHEN NOT MATCHED BY SOURCE AND source.value > 0 THEN DELETE",
+                "unavailable",
+            ),
+            (
+                "WHEN NOT MATCHED THEN INSERT VALUES (source.id, target.value)",
+                "unavailable",
+            ),
+            (
+                "WHEN MATCHED THEN INSERT VALUES (source.id, source.value)",
+                "INSERT is not allowed in a MATCHED merge clause",
+            ),
+            (
+                "WHEN MATCHED AND EXISTS (SELECT 1 FROM source) THEN DELETE",
+                "does not support subqueries",
+            ),
+        ] {
+            let sql = format!("MERGE INTO target USING source ON target.id = source.id {clause}");
+            let err = async { ctx.sql(&sql).await?.create_physical_plan().await }
+                .await
+                .expect_err(&sql);
+            assert_contains!(err.to_string(), expected);
+        }
+        let reserved = ctx
+            .sql(
+                "
+            MERGE INTO target USING (SELECT id AS __delta_rs_source, value FROM source) AS s
+              ON target.id = s.__delta_rs_source
+            WHEN MATCHED THEN UPDATE SET value = s.value
+        ",
+            )
+            .await?
+            .create_physical_plan()
+            .await
+            .expect_err("reserved merge field");
+        assert_contains!(
+            reserved.to_string(),
+            "conflicts with reserved merge columns"
+        );
+        assert_merge_state(
+            table.log_store().root_url().clone(),
+            table.version().unwrap(),
+            original,
+        )
+        .await
+    }
+
     #[tokio::test]
     async fn test_datafusion_sql_registration() -> Result<()> {
         let ctx = context_with_delta_table_factory();

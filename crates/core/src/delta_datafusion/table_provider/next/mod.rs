@@ -29,9 +29,13 @@ use std::collections::HashSet;
 use std::{borrow::Cow, fmt, sync::Arc};
 
 use arrow::datatypes::{DataType, Field, Schema, SchemaRef};
-use datafusion::common::{DataFusionError, Result};
+use datafusion::common::{DFSchemaRef, DataFusionError, Result, plan_err};
 use datafusion::datasource::{TableType, sink::DataSinkExec};
-use datafusion::logical_expr::{TableProviderFilterPushDown, dml::InsertOp};
+use datafusion::execution::SessionState;
+use datafusion::logical_expr::{
+    TableProviderFilterPushDown,
+    dml::{InsertOp, MergeIntoClause},
+};
 use datafusion::prelude::Expr;
 use datafusion::{
     catalog::{Session, TableProvider},
@@ -820,6 +824,47 @@ impl TableProvider for DeltaScan {
             Arc::new(data_sink),
             None,
         )))
+    }
+
+    async fn merge_into(
+        &self,
+        state: &dyn Session,
+        source: Arc<dyn ExecutionPlan>,
+        merge_schema: DFSchemaRef,
+        on: Expr,
+        clauses: Vec<MergeIntoClause>,
+    ) -> Result<Arc<dyn ExecutionPlan>> {
+        if self.file_selection.is_some()
+            || self.file_skipping_predicate.is_some()
+            || self.runtime_file_filter.is_some()
+        {
+            return plan_err!("MERGE INTO requires an unrestricted Delta target");
+        }
+        let log_store = self.log_store.clone().ok_or_else(|| {
+            DataFusionError::Plan("MERGE INTO requires a Delta target log store".into())
+        })?;
+        let state = state
+            .as_any()
+            .downcast_ref::<SessionState>()
+            .ok_or_else(|| {
+                DataFusionError::Plan("Delta MERGE INTO requires a DataFusion SessionState".into())
+            })?;
+        let snapshot = match &self.snapshot {
+            SnapshotWrapper::EagerSnapshot(snapshot) => snapshot.as_ref().clone(),
+            SnapshotWrapper::Snapshot(snapshot) => {
+                EagerSnapshot::try_new_with_snapshot(log_store.as_ref(), snapshot.clone()).await?
+            }
+        };
+
+        crate::operations::merge::plan_sql_merge(
+            log_store,
+            snapshot,
+            state,
+            source,
+            &merge_schema,
+            on,
+            clauses,
+        )
     }
 
     fn supports_filters_pushdown(
