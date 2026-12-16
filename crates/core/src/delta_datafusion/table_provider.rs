@@ -478,13 +478,10 @@ impl std::future::IntoFuture for TableProviderBuilder {
 }
 
 impl DeltaTable {
-    /// Get a table provider for the table referenced by this DeltaTable.
+    /// Get a [`TableProviderBuilder`] for this table.
     ///
-    /// See [`TableProviderBuilder`] for options when building the provider.
-    ///
-    /// A registered provider reads a fixed snapshot. After executing SQL `MERGE INTO`,
-    /// reopen the table and re-register the provider to query or merge against the new version.
-    /// SQL MERGE assignments address top-level target columns.
+    /// The provider reads a fixed snapshot. Reopen and re-register the table after
+    /// SQL `MERGE INTO` to use the new version. MERGE supports top-level assignments only.
     pub fn table_provider(&self) -> TableProviderBuilder {
         let mut builder = TableProviderBuilder::new().with_log_store(self.log_store());
         if let Ok(state) = self.snapshot() {

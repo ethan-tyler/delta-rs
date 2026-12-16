@@ -55,7 +55,7 @@ pub(crate) fn plan_sql_merge(
     let expected_len = target_len + source_schema.fields().len();
     if merge_schema.fields().len() != expected_len {
         return plan_err!(
-            "Delta MERGE INTO schema has {} fields, expected {expected_len} across target and source",
+            "MERGE schema has {} fields, expected {expected_len}",
             merge_schema.fields().len()
         );
     }
@@ -74,7 +74,7 @@ pub(crate) fn plan_sql_merge(
                 "source"
             };
             return plan_err!(
-                "Delta MERGE INTO {side} field '{}' ({}) differs from planned field '{}' ({})",
+                "MERGE {side} field '{}' ({}) differs from planned field '{}' ({})",
                 physical.name(),
                 physical.data_type(),
                 logical.name(),
@@ -88,47 +88,42 @@ pub(crate) fn plan_sql_merge(
         .find(|field| field.name().starts_with("__delta_rs_"))
     {
         return plan_err!(
-            "Delta MERGE INTO column '{}' conflicts with reserved merge columns",
+            "Column '{}' uses the reserved __delta_rs_ prefix",
             field.name()
         );
     }
     if source.boundedness().is_unbounded() {
-        return plan_err!("Delta MERGE INTO requires a bounded source");
+        return plan_err!("MERGE INTO requires a bounded source");
     }
     if clauses.is_empty() {
-        return plan_err!("Delta MERGE INTO requires at least one WHEN clause");
+        return plan_err!("MERGE INTO requires a WHEN clause");
     }
 
     let target_qualifier = merge_schema
         .iter()
         .take(target_len)
         .find_map(|(q, _)| q)
-        .ok_or_else(|| {
-            DataFusionError::Plan("Delta MERGE INTO requires a target qualifier".into())
-        })?;
+        .ok_or_else(|| DataFusionError::Plan("MERGE target is missing a qualifier".into()))?;
     let source_alias = merge_schema
         .iter()
         .skip(target_len)
         .find_map(|(q, _)| q)
         .map_or_else(|| "__delta_merge_source".into(), TableReference::to_string);
-    // Use the short target name in merge predicates when it still distinguishes the two sides.
     let target_alias = if target_qualifier.table() == source_alias {
         target_qualifier.to_string()
     } else {
         target_qualifier.table().to_owned()
     };
     if source_alias == target_alias {
-        return plan_err!(
-            "Delta MERGE INTO target and source resolve to the same alias '{target_alias}'"
-        );
+        return plan_err!("MERGE source and target share alias '{target_alias}'");
     }
-    // Binding the source under one alias requires unique output column names.
+    // Check for duplicate column names under the source alias.
     DFSchema::try_from_qualified_schema(
         TableReference::bare(source_alias.as_str()),
         &source_schema,
     )?;
 
-    // Resolve against SQL's scope before binding to the two relations in MergeBuilder.
+    // Resolve SQL qualifiers before rebinding columns to the merge inputs.
     let bind = |expr: Expr, allowed: Range<usize>| -> Result<Expr> {
         expr.transform(|expr| match expr {
             Expr::Column(column) => {
@@ -136,7 +131,7 @@ pub(crate) fn plan_sql_merge(
                 let index =
                     merge_schema.index_of_column(&Column::new(qualifier.cloned(), field.name()))?;
                 if !allowed.contains(&index) {
-                    return plan_err!("Column '{column}' is unavailable in this MERGE INTO clause");
+                    return plan_err!("Column '{column}' is out of scope for this MERGE clause");
                 }
                 let alias = if index < target_len {
                     &target_alias
@@ -153,7 +148,7 @@ pub(crate) fn plan_sql_merge(
             | Expr::SetComparison(_)
             | Expr::ScalarSubquery(_)
             | Expr::OuterReferenceColumn(..) => {
-                plan_err!("Delta MERGE INTO does not support subqueries in ON or WHEN clauses")
+                plan_err!("Subqueries are unsupported in MERGE ON and WHEN clauses")
             }
             _ => Ok(Transformed::no(expr)),
         })
@@ -194,7 +189,7 @@ pub(crate) fn plan_sql_merge(
                 },
             ) => {
                 if columns.is_empty() {
-                    // Positional SQL values follow the provider's order, including partition columns.
+                    // Use the provider's column order for positional INSERTs.
                     columns.extend(
                         merge_schema
                             .fields()
@@ -205,7 +200,7 @@ pub(crate) fn plan_sql_merge(
                 }
                 if columns.len() != values.len() {
                     return plan_err!(
-                        "Delta MERGE INTO INSERT has {} columns and {} values",
+                        "MERGE INSERT has {} columns and {} values",
                         columns.len(),
                         values.len()
                     );
@@ -216,7 +211,7 @@ pub(crate) fn plan_sql_merge(
                 )
             }
             (kind, action) => {
-                return plan_err!("Unsupported Delta MERGE INTO action {action:?} for {kind:?}");
+                return plan_err!("Invalid MERGE action {action:?} for WHEN {kind}");
             }
         };
         let mut bound = HashMap::new();
@@ -225,7 +220,7 @@ pub(crate) fn plan_sql_merge(
             let key = DeltaColumn::from(Column::new_unqualified(&name));
             let value = bind(value, columns.clone())?;
             if bound.insert(key, value.into()).is_some() {
-                return plan_err!("Duplicate Delta MERGE INTO assignment for column '{name}'");
+                return plan_err!("Duplicate MERGE assignment to '{name}'");
             }
         }
         operations.push((
@@ -271,8 +266,7 @@ impl PartitionStream for MergeSourcePartition {
     }
 
     fn execute(&self, _merge_context: Arc<TaskContext>) -> SendableRecordBatchStream {
-        // The nested merge plans its target and writes separately. The source belongs to the
-        // outer SQL execution and must receive that execution's context.
+        // Run the preplanned source with the caller's TaskContext.
         match self
             .source
             .execute(self.partition, Arc::clone(&self.context))
@@ -331,7 +325,7 @@ impl DeltaMergeExec {
             .with_session_fallback_policy(SessionFallbackPolicy::RequireSessionState)
             .with_target_alias(&self.target_alias)
             .with_source_alias(self.source_alias)
-            // A SQL source query can be volatile. Read it only once.
+            // A volatile source can return different rows on a second scan.
             .with_streaming(true);
         for (kind, operation) in self.operations {
             match kind {
@@ -347,11 +341,13 @@ impl DeltaMergeExec {
         let (_, metrics) = merge.await.map_err(|error| {
             if matches!(
                 &error,
-                DeltaTableError::Transaction { source: TransactionError::CommitConflict(_) }
+                DeltaTableError::Transaction {
+                    source: TransactionError::CommitConflict(_)
+                }
             ) {
                 return DataFusionError::from(error).context(format!(
-                    "Delta MERGE INTO '{}' conflicted while using registered version {read_version}. \
-                     Reopen and re-register the target before retrying",
+                    "Conflict merging into '{}' at registered version {read_version}. \
+                     Reopen and re-register the target",
                     self.target_alias
                 ));
             }
@@ -386,7 +382,7 @@ impl ExecutionPlan for DeltaMergeExec {
         _options: ReplaceChildrenOptions,
     ) -> Result<Arc<dyn ExecutionPlan>> {
         let [source] = children.as_slice() else {
-            return plan_err!("DeltaMergeExec requires one source child");
+            return plan_err!("DeltaMergeExec requires one child");
         };
         if source.schema() != self.source.schema() || source.boundedness().is_unbounded() {
             return plan_err!(
@@ -415,7 +411,7 @@ impl ExecutionPlan for DeltaMergeExec {
         context: Arc<TaskContext>,
     ) -> Result<SendableRecordBatchStream> {
         if partition != 0 {
-            return exec_err!("DeltaMergeExec has one output partition, got {partition}");
+            return exec_err!("DeltaMergeExec requires partition 0, got {partition}");
         }
         Ok(Box::pin(RecordBatchStreamAdapter::new(
             self.schema(),

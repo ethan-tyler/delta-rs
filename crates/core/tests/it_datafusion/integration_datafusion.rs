@@ -476,7 +476,7 @@ mod local {
                 MergeSourceEnd::Fail => Box::pin(RecordBatchStreamAdapter::new(
                     self.schema.clone(),
                     rows.chain(stream::iter([Err(DataFusionError::Execution(
-                        "injected MERGE source error".into(),
+                        "injected source error".into(),
                     ))])),
                 )),
                 MergeSourceEnd::Pending { started, dropped } => {
@@ -631,8 +631,8 @@ mod local {
               ON datafusion.public.target.id = datafusion.public.source.id
             WHEN MATCHED THEN UPDATE SET value = datafusion.public.source.value
             WHEN NOT MATCHED THEN INSERT VALUES (datafusion.public.source.id, datafusion.public.source.value)
-        ").await?.collect().await.expect_err("source error must fail SQL MERGE");
-        assert_contains!(error.to_string(), "injected MERGE source error");
+        ").await?.collect().await.expect_err("expected a source error");
+        assert_contains!(error.to_string(), "injected source error");
         assert_merge_state(
             table.log_store().root_url().clone(),
             table.version().unwrap(),
@@ -718,7 +718,7 @@ mod local {
         let error = merge
             .collect()
             .await
-            .expect_err("stale SQL MERGE must conflict");
+            .expect_err("expected a commit conflict");
         let DataFusionError::External(error) = error.find_root() else {
             panic!("expected Delta commit conflict, got {error}");
         };
@@ -756,7 +756,7 @@ mod local {
             .await?
             .collect()
             .await
-            .expect_err("registered version is stale");
+            .expect_err("expected a conflict with the registered version");
         assert_contains!(error.to_string(), format!("registered version {version}"));
         assert_contains!(error.to_string(), "Reopen and re-register the target");
         assert_merge_state(
@@ -778,11 +778,11 @@ mod local {
         for (clause, expected) in [
             (
                 "WHEN NOT MATCHED BY SOURCE AND source.value > 0 THEN DELETE",
-                "unavailable",
+                "out of scope",
             ),
             (
                 "WHEN NOT MATCHED THEN INSERT VALUES (source.id, target.value)",
-                "unavailable",
+                "out of scope",
             ),
             (
                 "WHEN MATCHED THEN INSERT VALUES (source.id, source.value)",
@@ -790,7 +790,7 @@ mod local {
             ),
             (
                 "WHEN MATCHED AND EXISTS (SELECT 1 FROM source) THEN DELETE",
-                "does not support subqueries",
+                "Subqueries are unsupported",
             ),
         ] {
             let sql = format!("MERGE INTO target USING source ON target.id = source.id {clause}");
@@ -810,11 +810,8 @@ mod local {
             .await?
             .create_physical_plan()
             .await
-            .expect_err("reserved merge field");
-        assert_contains!(
-            reserved.to_string(),
-            "conflicts with reserved merge columns"
-        );
+            .expect_err("expected a reserved column error");
+        assert_contains!(reserved.to_string(), "uses the reserved __delta_rs_ prefix");
         assert_merge_state(
             table.log_store().root_url().clone(),
             table.version().unwrap(),

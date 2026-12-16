@@ -838,17 +838,15 @@ impl TableProvider for DeltaScan {
             || self.file_skipping_predicate.is_some()
             || self.runtime_file_filter.is_some()
         {
-            return plan_err!("MERGE INTO requires an unrestricted Delta target");
+            return plan_err!("MERGE INTO requires the full target table");
         }
         let log_store = self.log_store.clone().ok_or_else(|| {
-            DataFusionError::Plan("MERGE INTO requires a Delta target log store".into())
+            DataFusionError::Plan("MERGE INTO requires a target log store".into())
         })?;
         let state = state
             .as_any()
             .downcast_ref::<SessionState>()
-            .ok_or_else(|| {
-                DataFusionError::Plan("Delta MERGE INTO requires a DataFusion SessionState".into())
-            })?;
+            .ok_or_else(|| DataFusionError::Plan("MERGE INTO requires a SessionState".into()))?;
         crate::operations::merge::plan_sql_merge(
             log_store,
             self.snapshot.snapshot().clone(),

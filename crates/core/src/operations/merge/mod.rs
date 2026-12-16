@@ -2071,8 +2071,8 @@ fn should_remove_rewritten_file(
 }
 
 fn disable_collect_left_for_streaming_merge(state: &mut SessionState) {
-    // A small target collected as the build side is read before source filters are ready.
-    // DataFusion can still swap a partitioned join when it knows both input sizes.
+    // CollectLeft can read the target before source filters are ready.
+    // Partitioned joins can still swap inputs based on stats.
     let optimizer = &mut state.config_mut().options_mut().optimizer;
     optimizer.hash_join_single_partition_threshold = 0;
     optimizer.hash_join_single_partition_threshold_rows = 0;
@@ -2629,10 +2629,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_merge_streaming_source_target_on_build_side() {
-        // With a session that keeps DataFusion's default join thresholds, the small target is the
-        // build side of the join. The target is read before the source statistics are known, so
-        // no file is skipped. The default streamed-merge session disables CollectLeft.
-        // With this one-shot source, the partitioned join keeps the source on the build side.
+        // DataFusion builds on the small target before it has source stats to prune files.
         let schema = get_arrow_schema(&None);
         let table = setup_table(Some(vec!["modified"])).await;
         let table = write_data(table, &schema).await;
@@ -2657,8 +2654,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_merge_streaming_source_default_session_keeps_source_on_build_side() {
-        // The default session disables CollectLeft, and this one-shot source has unknown
-        // statistics. The partitioned join builds on the source and skips the other target file.
+        // With CollectLeft disabled and no source stats, the join builds on the source.
         let schema = get_arrow_schema(&None);
         let table = setup_table(Some(vec!["modified"])).await;
         let table = write_data(table, &schema).await;
