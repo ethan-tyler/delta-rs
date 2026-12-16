@@ -247,6 +247,48 @@ mod local {
         Ok(())
     }
 
+    #[rstest::rstest]
+    #[case::explicit_reordered("INSERT (value, id) VALUES (s.value, s.id)")]
+    #[case::implicit("INSERT VALUES (s.id, s.value)")]
+    #[tokio::test]
+    async fn sql_merge_partition_column_first(#[case] insert: &str) -> TestResult {
+        let (_dir, table) = prepare_table(
+            vec![merge_batch(vec![1, 2], vec![10, 20])],
+            SaveMode::Append,
+            vec!["id".into()],
+        )
+        .await;
+        let ctx = SessionContext::new();
+        let provider = table.table_provider().await?;
+        assert_eq!(provider.schema().field(0).name(), "id");
+        ctx.register_table("target", provider)?;
+        ctx.register_batch("source", merge_batch(vec![2, 3], vec![200, 300]))?;
+
+        let result = ctx
+            .sql(&format!(
+                "MERGE INTO target USING source AS s ON target.id = s.id
+                 WHEN MATCHED THEN UPDATE SET value = s.value
+                 WHEN NOT MATCHED THEN {insert}"
+            ))
+            .await?
+            .collect()
+            .await?;
+        assert_eq!(
+            result[0]
+                .column(0)
+                .as_any()
+                .downcast_ref::<UInt64Array>()
+                .unwrap(),
+            &UInt64Array::from(vec![2]),
+        );
+        assert_merge_state(
+            table.log_store().root_url().clone(),
+            table.version().unwrap() + 1,
+            merge_batch(vec![1, 2, 3], vec![10, 200, 300]),
+        )
+        .await
+    }
+
     #[derive(Debug)]
     enum MergeSourceEnd {
         Done,
