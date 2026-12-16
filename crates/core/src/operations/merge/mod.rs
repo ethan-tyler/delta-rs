@@ -2069,6 +2069,15 @@ fn should_remove_rewritten_file(
     let full_id = normalize_path_as_file_id(log_path, table_root, "merge remove")?;
     Ok(survivors.contains(full_id.as_str()))
 }
+
+fn disable_collect_left_for_streaming_merge(state: &mut SessionState) {
+    // A small target collected as the build side is read before source filters are ready.
+    // DataFusion can still swap a partitioned join when it knows both input sizes.
+    let optimizer = &mut state.config_mut().options_mut().optimizer;
+    optimizer.hash_join_single_partition_threshold = 0;
+    optimizer.hash_join_single_partition_threshold_rows = 0;
+}
+
 impl std::future::IntoFuture for MergeBuilder {
     type Output = DeltaResult<(DeltaTable, MergeMetrics)>;
     type IntoFuture = BoxFuture<'static, Self::Output>;
@@ -2090,21 +2099,13 @@ impl std::future::IntoFuture for MergeBuilder {
 
             let parent = this.log_store.clone();
             let (snapshot, metrics) = with_operation(&parent, |log_store| async move {
-                let (mut state, _) = resolve_session_state(
+                let (state, _) = resolve_session_state(
                     this.state.as_deref(),
                     this.session_fallback_policy,
                     || {
                         let mut state = create_session().state();
-                        // Default session only (no caller session), streamed merges only: keep the
-                        // source on the build side of the join. DataFusion 56 can make a small
-                        // target the build side, and then the target scan reads every file before
-                        // the source's runtime predicates exist. This applies to every default
-                        // streamed merge, not only those that skip files, because skip_files is
-                        // computed later in `execute`. Documented in the commit message.
                         if this.streaming {
-                            let options = state.config_mut().options_mut();
-                            options.optimizer.hash_join_single_partition_threshold = 0;
-                            options.optimizer.hash_join_single_partition_threshold_rows = 0;
+                            disable_collect_left_for_streaming_merge(&mut state);
                         }
                         state
                     },
@@ -2630,8 +2631,8 @@ mod tests {
     async fn test_merge_streaming_source_target_on_build_side() {
         // With a session that keeps DataFusion's default join thresholds, the small target is the
         // build side of the join. The target is read before the source statistics are known, so
-        // no file is skipped. The default streamed-merge session forces the source as build side
-        // (see `into_future`), so this case needs an explicit session.
+        // no file is skipped. The default streamed-merge session disables CollectLeft.
+        // With this one-shot source, the partitioned join keeps the source on the build side.
         let schema = get_arrow_schema(&None);
         let table = setup_table(Some(vec!["modified"])).await;
         let table = write_data(table, &schema).await;
@@ -2656,10 +2657,8 @@ mod tests {
 
     #[tokio::test]
     async fn test_merge_streaming_source_default_session_keeps_source_on_build_side() {
-        // Without a caller session, the streamed merge uses the default session, which keeps the
-        // source on the build side of the join. The target scan then skips the file that cannot
-        // match the source (A is in file 1 of 2 target files for `modified`), so only one
-        // target file is scanned. This covers the default-session branch in `into_future`.
+        // The default session disables CollectLeft, and this one-shot source has unknown
+        // statistics. The partitioned join builds on the source and skips the other target file.
         let schema = get_arrow_schema(&None);
         let table = setup_table(Some(vec!["modified"])).await;
         let table = write_data(table, &schema).await;

@@ -27,7 +27,9 @@ use datafusion::prelude::DataFrame;
 use delta_kernel::engine::arrow_conversion::TryIntoArrow as _;
 use futures::stream;
 
-use super::{MergeBuilder, MergeOperationConfig, OperationType};
+use super::{
+    MergeBuilder, MergeOperationConfig, OperationType, disable_collect_left_for_streaming_merge,
+};
 use crate::DeltaTableError;
 use crate::delta_datafusion::{DeltaColumn, Expression, SessionFallbackPolicy};
 use crate::kernel::transaction::TransactionError;
@@ -298,7 +300,7 @@ struct DeltaMergeExec {
 }
 
 impl DeltaMergeExec {
-    async fn run(self, context: Arc<TaskContext>) -> Result<RecordBatch> {
+    async fn run(mut self, context: Arc<TaskContext>) -> Result<RecordBatch> {
         let schema = self.source.schema();
         let partitions = (0..self.source.output_partitioning().partition_count())
             .map(|partition| {
@@ -317,6 +319,7 @@ impl DeltaMergeExec {
             None,
         )?
         .build()?;
+        disable_collect_left_for_streaming_merge(&mut self.state);
         let source = DataFrame::new(self.state.clone(), source_plan);
 
         let read_version = self.snapshot.version();
