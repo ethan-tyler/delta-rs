@@ -940,6 +940,7 @@ async fn execute(
     let join_schema_df = build_join_schema(source_schema, target_schema, &JoinType::Full)?;
 
     let predicate = predicate.resolve(&state, Arc::new(join_schema_df.clone()))?;
+    let merge_predicate = fmt_expr_to_sql(&predicate)?;
 
     // Attempt to construct an early filter that we can apply to the Add action list and the delta scan.
     // In the case where there are partition columns in the join predicate, we can scan the source table
@@ -1878,7 +1879,7 @@ async fn execute(
     // Do not make a commit when there are zero updates to the state
     let operation = DeltaOperation::Merge {
         predicate: commit_predicate,
-        merge_predicate: Some(fmt_expr_to_sql(&predicate)?),
+        merge_predicate: Some(merge_predicate),
         matched_predicates: match_operations,
         not_matched_predicates: not_match_target_operations,
         not_matched_by_source_predicates: not_match_source_operations,

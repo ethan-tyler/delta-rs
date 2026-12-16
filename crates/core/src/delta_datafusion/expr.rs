@@ -545,16 +545,6 @@ struct SqlFormat<'a> {
     expr: &'a Expr,
 }
 
-macro_rules! expr_vec_fmt {
-    ( $ARRAY:expr ) => {{
-        $ARRAY
-            .iter()
-            .map(|e| format!("{}", SqlFormat { expr: e }))
-            .collect::<Vec<String>>()
-            .join(", ")
-    }};
-}
-
 struct BinaryExprFormat<'a> {
     expr: &'a BinaryExpr,
 }
@@ -622,7 +612,11 @@ impl Display for SqlFormat<'_> {
             Expr::IsNotFalse(expr) => write!(f, "{} IS NOT FALSE", SqlFormat { expr }),
             Expr::IsNotUnknown(expr) => write!(f, "{} IS NOT UNKNOWN", SqlFormat { expr }),
             Expr::BinaryExpr(expr) => write!(f, "{}", BinaryExprFormat { expr }),
-            Expr::ScalarFunction(func) => fmt_function(f, func.func.name(), false, &func.args),
+            Expr::ScalarFunction(func) => {
+                write!(f, "{}(", func.func.name())?;
+                fmt_expr_list(f, &func.args)?;
+                write!(f, ")")
+            }
             Expr::Cast(Cast { expr, field }) => {
                 let data_type = field.data_type();
                 write!(f, "arrow_cast({}, '{data_type}')", SqlFormat { expr })
@@ -680,14 +674,18 @@ impl Display for SqlFormat<'_> {
                 escape_char,
                 case_insensitive: _,
             }) => {
-                write!(f, "{expr}")?;
+                write!(f, "{}", SqlFormat { expr })?;
                 if *negated {
                     write!(f, " NOT")?;
                 }
                 if let Some(char) = escape_char {
-                    write!(f, " SIMILAR TO {pattern} ESCAPE '{char}'")
+                    write!(
+                        f,
+                        " SIMILAR TO {} ESCAPE '{char}'",
+                        SqlFormat { expr: pattern }
+                    )
                 } else {
-                    write!(f, " SIMILAR TO {pattern}")
+                    write!(f, " SIMILAR TO {}", SqlFormat { expr: pattern })
                 }
             }
             Expr::InList(InList {
@@ -695,11 +693,10 @@ impl Display for SqlFormat<'_> {
                 list,
                 negated,
             }) => {
-                if *negated {
-                    write!(f, "{expr} NOT IN ({})", expr_vec_fmt!(list))
-                } else {
-                    write!(f, "{expr} IN ({})", expr_vec_fmt!(list))
-                }
+                let not = if *negated { " NOT" } else { "" };
+                write!(f, "{}{not} IN (", SqlFormat { expr })?;
+                fmt_expr_list(f, list)?;
+                write!(f, ")")
             }
             _ => Err(fmt::Error),
         }
@@ -715,17 +712,14 @@ pub fn fmt_expr_to_sql(expr: &Expr) -> Result<String, DeltaTableError> {
     Ok(s)
 }
 
-fn fmt_function(f: &mut fmt::Formatter, fun: &str, distinct: bool, args: &[Expr]) -> fmt::Result {
-    let args: Vec<String> = args
-        .iter()
-        .map(|arg| format!("{}", SqlFormat { expr: arg }))
-        .collect();
-
-    let distinct_str = match distinct {
-        true => "DISTINCT ",
-        false => "",
-    };
-    write!(f, "{fun}({distinct_str}{})", args.join(", "))
+fn fmt_expr_list(f: &mut fmt::Formatter, exprs: &[Expr]) -> fmt::Result {
+    for (index, expr) in exprs.iter().enumerate() {
+        if index > 0 {
+            write!(f, ", ")?;
+        }
+        write!(f, "{}", SqlFormat { expr })?;
+    }
+    Ok(())
 }
 
 macro_rules! format_option {
